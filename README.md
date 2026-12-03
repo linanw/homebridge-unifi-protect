@@ -24,6 +24,10 @@ The public Matter fork is `@linanw/homebridge-unifi-protect`, based on upstream 
 
 For an existing installation of `homebridge-unifi-protect@8.2.2-matter.1`, replace the installed plugin in its existing directory. For an npm-managed installation, the dependency can use the legacy key `homebridge-unifi-protect` with the value `npm:@linanw/homebridge-unifi-protect@8.2.2-matter.2` or a pinned scoped tarball. Keep a copy of the previous package and dependency manifest. Keep the same child bridge configuration and cached accessories. The fork retains the original registration name and camera UUID derivation. Use a single installation for this platform. Rolling back uses the previous package at the same path and a restart of the Protect child bridge.
 
+## Device identifiers and network addresses
+
+In Homebridge, open the plugin settings and select a Protect controller. Its device table lists the Protect device ID, IP address and MAC address reported for each adopted device. Select a device to see its details. After a successful connection, the same controller and login can display the last known table while the controller is offline. An empty address is shown as a dash.
+
 ## <A NAME="why"></A>Why Use This Plugin For UniFi Protect Support In HomeKit?
 This plugin attempts to bridge a gap in the UniFi Protect ecosystem by providing native HomeKit support on par with what you would expect from a first-party native HomeKit solution. My north star has always been to create a plugin that *just works* with minimal required configuration by you to get up and running. All you need is the hostname or IP address of the Protect controller and local user credentials on the Protect controller. That's it. The defaults are sane and correct for the vast majority of people. For the adventurous, there are rich capabilities you can explore to enable you to further tailor your experience. All provided through an elegant webUI accessed through the Homebridge Config UI that allows you to explore all of the more sophisticated capabilities of this plugin in an approachable way.
 

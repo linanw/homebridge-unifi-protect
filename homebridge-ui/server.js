@@ -10,9 +10,10 @@
 import { ProtectCertificateError, ProtectClient, isDeviceAdopted, noopLog } from "unifi-protect";
 import { UNREPORTED_CONTROLLER_RECORD, UNSUPPORTED_PROTECT_VERSION, isSupportedProtectVersion } from "../dist/nvr/nvr-policy.js";
 import { featureOptionCategories, featureOptions } from "../dist/options.js";
+import { previousDirectory, rememberDirectory, settingsDevice } from "./device-directory.js";
 import { HomebridgePluginUiServer } from "@homebridge/plugin-ui-utils";
 import { composeMigrationPatch } from "../dist/options-retired.js";
-import { deviceDisplayName } from "../dist/devices/device-descriptor.js";
+import { join } from "node:path";
 import util from "node:util";
 
 class PluginUiServer extends HomebridgePluginUiServer {
@@ -38,6 +39,7 @@ class PluginUiServer extends HomebridgePluginUiServer {
       // The connection outcome is probe-local state that travels back in the answer: a failed probe fills this with a user-facing message, and the answer tagged
       // as a failure carries it, so the webUI reads the failure from the answer it belongs to.
       let errorInfo = "";
+      const directory = join(this.homebridgeStoragePath, "unifi-protect-device-directory");
 
       // A quiet logging shim for the short-lived client: debug/info/warn stay silent (noopLog), while error captures the message so the probe can return the most
       // recent failure reason to the user. The unifi-protect ProtectLogging signature is (message, ...parameters), so we spread the rest parameters into util.format.
@@ -90,13 +92,18 @@ class PluginUiServer extends HomebridgePluginUiServer {
            * names accessories with, and it travels in a field of its own beside the controller's name, so the page applies only the custom name being edited, which
            * it reads from the configuration it already holds, and shows an edit before anything is saved.
            */
-          const adopted = (devices) => devices.map(device => device.config).filter(isDeviceAdopted).map(config => ({ ...config, homeKitName: deviceDisplayName(config) }))
+          const adopted = (devices) => devices.map(device => device.config).filter(isDeviceAdopted).map(settingsDevice)
             .sort((a, b) => a.homeKitName.localeCompare(b.homeKitName));
 
           // Return the controller first, then the adopted devices by category, tagged as a connection. The controller is element 0 - the controller-as-device entry
           // the feature options webUI selects on initial load.
-          return { devices: [ client.nvr.config, ...adopted(client.cameras), ...adopted(client.chimes), ...adopted(client.fobs), ...adopted(client.lights),
-            ...adopted(client.relays), ...adopted(client.sensors), ...adopted(client.viewers) ], kind: "connected" };
+          const devices = [ settingsDevice(client.nvr.config), ...adopted(client.cameras), ...adopted(client.chimes), ...adopted(client.fobs),
+            ...adopted(client.lights), ...adopted(client.relays), ...adopted(client.sensors), ...adopted(client.viewers) ];
+
+          // A read-only storage mount still permits a live connection and display.
+          await rememberDirectory(directory, controller, devices).catch(() => undefined);
+
+          return { devices, kind: "connected" };
         } finally {
 
           // Release the client and its realtime connection on every exit path... the raw-JavaScript equivalent of an `await using` declaration's scope-bound disposal.
@@ -118,7 +125,8 @@ class PluginUiServer extends HomebridgePluginUiServer {
 
         // A certificate that did not verify is tagged as its own kind of failure, so the page can say what to change rather than reading unifi-protect's sentence for
         // it. The class is read off the thrown error, which the connect rethrows as it is, rather than off errorInfo, which is text.
-        return { kind: (error instanceof ProtectCertificateError) ? "certificate" : "error", message: errorInfo };
+        return { directory: await previousDirectory(directory, controller), kind: (error instanceof ProtectCertificateError) ? "certificate" : "error",
+          message: errorInfo };
       }
     });
   }

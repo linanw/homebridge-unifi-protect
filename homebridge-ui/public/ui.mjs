@@ -259,6 +259,8 @@ const getControllers = ({ config }) => {
 // Return the list of devices associated with a given Protect controller, paired with the connection outcome. The framework injects the live platform config alongside
 // the selected controller, so we can recover the selected controller's credentials (which the sidebar entries deliberately omit) without reaching for the config
 // ourselves. A connection failure travels back on the result rather than through a separate request.
+const previousDirectories = new Map();
+
 const getDevices = async (selectedController, { config }) => {
 
   injectedConfig = config;
@@ -299,6 +301,15 @@ const getDevices = async (selectedController, { config }) => {
    */
   const [settled] = await Promise.allSettled([homebridge.request("/getDevices", { address: controller.address, password: controller.password,
     username: controller.username, verifyTls: controller.verifyTls })]);
+
+  if((settled.status === "fulfilled") && Array.isArray(settled.value?.directory)) {
+
+    previousDirectories.set(controller.address, settled.value.directory);
+  } else {
+
+    previousDirectories.delete(controller.address);
+  }
+
   const verdict = readDeviceListAnswer(settled);
 
   processDeviceList({ address: controller.address, devices: verdict.devices });
@@ -805,6 +816,18 @@ const showControllerErrorPanel = ({ controller, panel, signal }) => {
 
   // A controller-less error render - a configuration read that failed, or a controller list that never arrived - has nothing for this card to edit.
   errorPanel.editor.render(controller?.serialNumber ?? null);
+  panel.querySelector("[data-network-directory]")?.remove();
+
+  const devices = previousDirectories.get(controller?.serialNumber);
+
+  if(devices?.length) {
+
+    const previous = networkDirectory(devices);
+
+    previous.dataset.networkDirectory = "";
+    previous.querySelector("table").createCaption().textContent = "Last known devices";
+    panel.append(previous);
+  }
 };
 
 /* The two sub-containers this hook renders through, paired with the mount they belong to, or null before the first render of the session.
@@ -818,6 +841,56 @@ const showControllerErrorPanel = ({ controller, panel, signal }) => {
  * must never reach it.
  */
 let detailsPanel = null;
+
+// The controller selection lists its adopted physical devices once, independently of HomeKit services or Matter endpoints.
+const networkDirectory = (devices) => {
+
+  const table = document.createElement("table");
+
+  table.className = "table table-sm mb-3";
+  table.setAttribute("aria-label", "Protect device identifiers and network addresses");
+
+  const header = table.createTHead().insertRow();
+
+  for(const label of [ "Device", "Protect Device ID", "IP Address", "MAC Address" ]) {
+
+    const cell = document.createElement("th");
+
+    cell.scope = "col";
+    cell.textContent = label;
+    header.append(cell);
+  }
+
+  const body = table.createTBody();
+  const seen = new Set();
+
+  for(const device of devices) {
+
+    const identity = device.id || device.mac;
+
+    if(identity && seen.has(identity)) {
+
+      continue;
+    }
+
+    seen.add(identity);
+
+    const row = body.insertRow();
+    const name = isController(device) ? device.name : deviceLinkName({ ...device, serialNumber: device.mac });
+
+    for(const value of [ name || device.marketName, device.id, device.host, device.mac ]) {
+
+      row.insertCell().textContent = value || "—";
+    }
+  }
+
+  const wrapper = document.createElement("div");
+
+  wrapper.className = "table-responsive";
+  wrapper.append(table);
+
+  return wrapper;
+};
 
 // Show the details for this device.
 const showProtectDetails = ({ device, panel, signal }) => {
@@ -877,6 +950,7 @@ const showProtectDetails = ({ device, panel, signal }) => {
   grid.className = "device-stats-grid";
   grid.append(
 
+    buildStatRow("Protect Device ID", device.id || "—", "stat-value fo-monospace"),
     buildStatRow("Model", device.marketName ?? device.type, "stat-value"),
     buildStatRow("MAC Address", device.mac, "stat-value fo-monospace"),
     buildStatRow("IP Address", ipValue, "stat-value fo-monospace"),
@@ -884,6 +958,16 @@ const showProtectDetails = ({ device, panel, signal }) => {
   );
 
   statsRegion.replaceChildren(grid);
+
+  if(isController(device)) {
+
+    const devices = answers.get(device.hbupConfigAddress);
+
+    if(devices) {
+
+      statsRegion.append(networkDirectory(devices));
+    }
+  }
 };
 
 // Render a wire identifier as picker copy: split the camelCase joins and the underscores, then capitalize each word. It answers for any value whose catalog entry
