@@ -3,22 +3,27 @@
  * testing.helpers.ts: The media-subsystem test helpers for homebridge-unifi-protect.
  *
  * This file owns the doubles the streaming, recording, timeshift, and snapshot tests drive: TestCameraHost, the reusable stand-in for the camera-host contract the
- * media classes read their configuration and channel selection through, plus the fMP4 fragment builders and the livestream-subscription doubles that feed a real
- * timeshift buffer without a controller or an FFmpeg process. The fragment builders compose genuine boxes through homebridge-plugin-utils' real writers, so what a
- * buffer parses here is what it would parse on the wire, and the controllable livestream double exposes the steering a recovery or discontinuity test needs.
+ * media classes read their configuration and channel selection through, plus the fMP4 fragment builders, the splitter for a fragment HBPU's builder made, the one
+ * media Segment builder every suite and double feeds a livestream through, the livestream-subscription doubles that feed a real timeshift buffer without a
+ * controller or an FFmpeg process, and the teardown that ends every FFmpeg process double a row's factories left running.
+ * The fragment builders compose genuine boxes through homebridge-plugin-utils' real writers, so what a buffer parses here is what it would parse on the wire, and the
+ * controllable livestream double exposes the steering a recovery or discontinuity test needs.
  *
  * Fidelity to the cited contracts, not invention, is the line these doubles hold: the camera-host surface is the plugin's own, and the segment and subscription shapes
  * are unifi-protect's. The cross-cutting core - the Homebridge runtime, the state store, and the streaming and timeshift stubs - lives in the root harness every
  * subsystem's testing.helpers.ts imports from.
  */
 import type { ChannelProfile, SelectChannelOptions } from "./resolution.ts";
-import type { HomebridgePluginLogging, Nullable, RecordingProcessFactory } from "homebridge-plugin-utils";
-import type { LivestreamDescription, LivestreamInit, LivestreamSubscriptionState, ProtectCameraConfig, Segment, SnapshotOptions, TalkbackSession } from "unifi-protect";
+import type { ExecProcessFactory, HomebridgePluginLogging, Nullable, RecordingProcessFactory, RtpDemuxerFactory, RtpPortAllocator,
+  StreamingProcessFactory } from "homebridge-plugin-utils";
+import type { LivestreamDescription, LivestreamInit, LivestreamSubscriptionState, ProtectCameraConfig, Segment, SnapshotOptions, TalkbackAudioCodec,
+  TalkbackSession } from "unifi-protect";
 import type { LivestreamHostOptions, ProtectCameraHost } from "./camera-host.ts";
-import { SAMPLE_FLAG_NON_SYNC, onAbort } from "homebridge-plugin-utils";
-import type { TestClock, TestLogEntry } from "homebridge-plugin-utils/testing";
+import { SAMPLE_FLAG_NON_SYNC, onAbort, splitMoofMdat } from "homebridge-plugin-utils";
+import type { TestClock, TestExecProcessFactory, TestHomebridgeApi, TestLogEntry, TestMqttClient, TestStreamingProcess, TestStreamingProcessFactory } from
+  "homebridge-plugin-utils/testing";
+import { TestExecProcess, makeBox, makeContainer, makeTrunBox, settle } from "homebridge-plugin-utils/testing";
 import { TestStateStore, makeProtectState, makeTestAccessory } from "../testing.helpers.ts";
-import { makeBox, makeContainer, makeTrunBox } from "homebridge-plugin-utils/testing";
 import type { API } from "homebridge";
 import { G2_PRO_CHANNELS } from "../camera.fixtures.ts";
 import type { LivestreamSubscription } from "./livestream.ts";
@@ -29,6 +34,7 @@ import type { ProtectPlatform } from "../platform.ts";
 import type { StreamingDelegate } from "./stream-delegate.ts";
 import type { TestProtectAccessory } from "../testing.helpers.ts";
 import type { TestProtectNvr } from "../nvr/testing.helpers.ts";
+import { TestTalkbackFactory } from "unifi-protect/testing";
 import { makeCameraConfig } from "../devices/testing.helpers.ts";
 import { makeTestNvr } from "../nvr/testing.helpers.ts";
 
@@ -59,7 +65,8 @@ export class TestCameraHost implements ProtectCameraHost {
   public accessory: ProtectAccessory;
   public accessoryName = "Test Camera";
   public api: API;
-  // The flashlight states a streaming session drove, in order. The delegates under these suites never start or stop a session, so it reads empty there.
+  // The flashlight states a streaming session drove, in order. Only a package camera's session drives the flashlight, so it reads empty over the host's default
+  // accessory, which is no package camera's.
   public readonly driveFlashlightCalls: boolean[] = [];
 
   // The settable feature predicate; defaults to "no feature enabled", the quiet default the delegate construction paths read against.
@@ -69,8 +76,10 @@ export class TestCameraHost implements ProtectCameraHost {
   // holds unchanged; a test about the no-RTSP population flips it.
   public hasRtspStream = true;
 
-  // A complete neutral ProtectCameraHints literal - every boolean false, every number 0, every string empty, no custom name, the nested cropOptions zeroed - so a
-  // delegate reads a fully populated hint bag with no behavior turned on (crop false is required for the two-sided snapshot test, which must NOT enter the crop pass).
+  // A complete neutral ProtectCameraHints literal - every boolean false, every number 0, every string empty, no custom name, the nested cropOptions zeroed, and the
+  // tier selection the catalog's defaults make, every quality available, none kept running and High recorded - so a delegate reads a fully populated hint bag with no
+  // behavior turned on and a camera on the multi-tier camera stack offers every channel (crop false is required for the two-sided snapshot test, which must NOT enter
+  // the crop pass).
   public hints: ProtectCameraHints = {
 
     crop: false,
@@ -96,6 +105,7 @@ export class TestCameraHost implements ProtectCameraHost {
     smartOccupancy: [],
     standalone: false,
     substrateDefault: "",
+    tierSelection: { alwaysOn: [], available: [ "HIGH", "MEDIUM", "LOW" ], recorded: "HIGH" },
     transcode: false,
     transcodeBitrate: 0,
     transcodeHighLatency: false,
@@ -108,8 +118,14 @@ export class TestCameraHost implements ProtectCameraHost {
   // Whether this camera can back HomeKit Secure Video. Settable so a recording-behavior test can flip it; defaults false.
   public isHksvCapable = false;
 
+  // Whether this controller adopts the camera, which the record's half of availability reads beside isOnline. Settable; defaults true.
+  public isAdopted = true;
+
   // Whether the plugin can vouch for this camera's values. No delegate reads it; it completes the device context. Defaults true.
   public isAvailable = true;
+
+  // Whether the camera's record reads it connected, which a delegate on the multi-tier camera stack defers recording on. Defaults true.
+  public isOnline = true;
 
   // The behavior-bearing reachability gate: the snapshot delegate returns null before any pipeline when this is false, so the two-sided snapshot test sets it both
   // ways. Defaults true.
@@ -143,11 +159,21 @@ export class TestCameraHost implements ProtectCameraHost {
   // logs that the camera could not be rebooted; the call is still recorded in rebootCalls before the rejection, matching production's invoke-then-fail ordering.
   public rebootError?: Error;
 
+  // The record's half of the camera's availability, derived as the camera derives it: adopted by this controller and reading the camera connected, so a row that moves
+  // either moves it.
+  public get recordAvailable(): boolean {
+
+    return this.isAdopted && this.isOnline;
+  }
+
   // The settable channel selectors; default null (no profile resolved), so the snapshot RTSP source - which would call selectChannel - never proceeds past its own
   // !stream guard anyway, keeping the two-sided test on the controller path.
   public selectChannel: (width: number, height: number, options: SelectChannelOptions) => Nullable<ChannelProfile> = () => null;
   public selectSubstrateChannel: () => Nullable<ChannelProfile> = () => null;
   public readonly setStatusLedCalls: boolean[] = [];
+
+  // Whether the camera's status light is on, which the recording status light reads. Settable; defaults off.
+  public statusLed = false;
 
   // The settable Buffer snapshotFromController resolves - the value the two-sided snapshot test threads through the delegate's controller source.
   public snapshotResult: Buffer = Buffer.from("test-snapshot");
@@ -156,7 +182,11 @@ export class TestCameraHost implements ProtectCameraHost {
   // The streaming delegate handle the snapshot/recording/timeshift consumers read; default undefined so the snapshot timeshift/RTSP sources early-return on their
   // !stream guards and the pipeline falls through to the controller source.
   public stream: StreamingDelegate | undefined = undefined;
-  public readonly talkbackCalls: { signal?: AbortSignal }[] = [];
+
+  // The factory the talkback interface connects through: unifi-protect's TestTalkbackFactory, which connects a real TalkbackSession over a fake socket and records each
+  // call with its signal and the socket its session dials. A row reaches a connect through the factory's connectCalls, and swaps in a factory built with autoOpen
+  // off to hold a session's open pending until it emits the open itself.
+  public talkbackFactory = new TestTalkbackFactory();
 
   // The camera-narrowed Protect device projection; settable, default a G2 Pro config so featureFlags / videoCodec reads resolve to a real record.
   public ufp: Readonly<ProtectCameraConfig>;
@@ -164,7 +194,23 @@ export class TestCameraHost implements ProtectCameraHost {
   // Whether buffer-backed livestreaming is enabled for this camera - the streaming demand arm of the standing buffer. Settable so a test can steer the
   // streaming arm on and off; defaults false.
   public usesTimeshiftLivestream = false;
+
+  // Whether the camera stands on HAP-NodeJS's multi-tier camera stack. Settable; defaults false, the single-tier camera stack.
+  public usesTierStack = false;
+
+  // The codec the camera's record names, read through the device projection so it follows a test that reassigns ufp.
+  public get videoCodec(): Nullable<string> {
+
+    return this.ufp.videoCodec;
+  }
+
   public videoCodecName = "h264";
+
+  // The recordable put-back interface: each setting a delegate on the multi-tier camera stack asked the camera to put its own state back on, in order.
+  public readonly operatingModePutBacks: ("nightVision" | "operatingModeIndicator")[] = [];
+
+  // The recordable operating-mode write interface: each write a delegate on the multi-tier camera stack hands the camera, in order.
+  public readonly operatingModeWrites: { field: "nightVision" | "operatingModeIndicator"; value: boolean }[] = [];
 
   // Compose the context half from real harness doubles, bridging each to its interface-required production type at the confined boundary.
   public constructor(init: { accessory: ProtectAccessory; nvr: TestProtectNvr }) {
@@ -214,6 +260,18 @@ export class TestCameraHost implements ProtectCameraHost {
     }
   }
 
+  // The recordable operating-mode write interface; records every write and resolves.
+  public async applyOperatingModeWrite(field: "nightVision" | "operatingModeIndicator", value: boolean): Promise<void> {
+
+    this.operatingModeWrites.push({ field, value });
+  }
+
+  // The recordable put-back interface; records every setting it is asked to put back.
+  public putOperatingModeBack(field: "nightVision" | "operatingModeIndicator"): void {
+
+    this.operatingModePutBacks.push(field);
+  }
+
   // The recordable status-LED interface; records every requested value and resolves true.
   public async setStatusLed(value: boolean): Promise<boolean> {
 
@@ -237,16 +295,11 @@ export class TestCameraHost implements ProtectCameraHost {
     return this.snapshotResult;
   }
 
-  // The recordable talkback interface. NOT exercised by the construction suites - TalkbackSession has a private constructor and #private fields, so there is no
-  // constructible literal; the never-called stub returns a confined sentinel cast, the same harness pattern TestStreamingDelegate uses for its opaque
-  // CameraController sentinel.
-  public async talkback(opts?: { signal?: AbortSignal }): Promise<TalkbackSession> {
+  // The talkback interface, answered by the talkback factory with a real session over its fake socket in the codec the caller names: a relayed two-way audio start
+  // and a talker on the multi-tier camera stack each open, send through and close the session unifi-protect ships, with only its wire faked.
+  public async talkback(opts?: { audio?: TalkbackAudioCodec; signal?: AbortSignal }): Promise<TalkbackSession> {
 
-    this.talkbackCalls.push(opts ?? {});
-
-    // The opaque sentinel: TalkbackSession is uninstantiable from a test, and the construction suites never call talkback, so the return is a confined cast no
-    // path reads.
-    return { hbupTestSentinel: "talkback-session" } as unknown as TalkbackSession;
+    return this.talkbackFactory.connect(opts);
   }
 }
 
@@ -268,8 +321,8 @@ export function makeChannelProfile(host: TestCameraHost, index = 0): ChannelProf
   return { channel, name: channel.name, resolution: [ 1920, 1080, 30 ], url: "rtsps://test" };
 }
 
-// Synthesize a genuine fMP4 media fragment on the published fMP4 builders so the production isKeyframe TRUN-flag parse runs against REAL bytes on the REAL path - no
-// isKeyframe injection point, so the test exercises the actual fMP4 keyframe coupling rather than a test-only divergence. The fragment is moof>traf>trun with a
+// Synthesize a genuine fMP4 media fragment on the published fMP4 builders so the production findKeyframe TRUN-flag parse runs against REAL bytes on the REAL path - no
+// keyframe injection point, so the test exercises the actual fMP4 keyframe coupling rather than a test-only divergence. The fragment is moof>traf>trun with a
 // first_sample_flags-bearing trun (the builder sets the data_offset and first_sample_flags TRUN flags, sample_count 1, data_offset 0). The ONLY difference between a
 // keyframe and a non-keyframe fragment is that first_sample_flags value: 0 leaves the SAMPLE_FLAG_NON_SYNC bit clear, marking a sync sample (a keyframe), while
 // SAMPLE_FLAG_NON_SYNC sets it, marking a non-sync sample (a non-keyframe) the production parse rejects. The mdat carries an empty body - the timeshift never decodes
@@ -284,7 +337,7 @@ function makeMediaFragment(options: { keyframe?: boolean } = {}): { data: Buffer
   return { data: Buffer.concat([ moof, mdat ]), mdat, moof };
 }
 
-// The keyframe-bearing fragment: makeMediaFragment with its default keyframe-true selection, so the production isKeyframe parse returns true. This is a thin
+// The keyframe-bearing fragment: makeMediaFragment with its default keyframe-true selection, so the production findKeyframe parse answers zero. This is a thin
 // wrapper whose default keyframe path writes first_sample_flags 0, so the KEYFRAME_FRAGMENT const, the segment-yielding parking double, and the keyframe
 // self-test all read the identical bytes.
 export function makeKeyframeFragment(): { data: Buffer; mdat: Buffer; moof: Buffer } {
@@ -292,13 +345,41 @@ export function makeKeyframeFragment(): { data: Buffer; mdat: Buffer; moof: Buff
   return makeMediaFragment();
 }
 
-// The non-keyframe-bearing fragment: makeMediaFragment with keyframe false, so the trun first_sample_flags carries SAMPLE_FLAG_NON_SYNC and the production isKeyframe
-// parse returns false on the REAL path. The timeshift suite pushes this through the controllable double to exercise the discontinuity keyframe-gate (a
+// The non-keyframe-bearing fragment: makeMediaFragment with keyframe false, so the trun first_sample_flags carries SAMPLE_FLAG_NON_SYNC and the production findKeyframe
+// parse answers null on the REAL path. The timeshift suite pushes this through the controllable double to exercise the discontinuity keyframe-gate (a
 // discontinuity-marked non-keyframe must defer the discontinuity emit until a clean keyframe arrives) and to drive any non-keyframe classification. Built at the use
 // site rather than cached in a module const so there is no unused-when-the-suite-changes SSOT cruft to drift.
 export function makeNonKeyframeFragment(): { data: Buffer; mdat: Buffer; moof: Buffer } {
 
   return makeMediaFragment({ keyframe: false });
+}
+
+// Carry a fragment's bytes as a media fragment, the shape the builders above hand out: the whole fragment and its moof and mdat halves, split where HBPU's
+// splitMoofMdat finds the mdat box, so a fragment HBPU's makeFragment builds reaches a suite as one the builders built would. A fragment with no mdat box throws,
+// because every fragment a suite builds carries one, and a split that passed it through would hand a consumer a segment no pool delivers.
+export function splitFragment(data: Buffer): { data: Buffer; mdat: Buffer; moof: Buffer } {
+
+  const boxes = splitMoofMdat(data);
+
+  if(!boxes) {
+
+    throw new Error("The fragment holds no mdat box to split it at.");
+  }
+
+  return { data, mdat: boxes.mdat, moof: boxes.moof };
+}
+
+// One media Segment around a fragment, in the shape unifi-protect's pool hands a consumer: the fragment's bytes and its moof and mdat halves. The discontinuity flag
+// marks the first media after a reconnect, the one segment the pool sets it on, which a consumer's discontinuity handling keys on. Every suite and double that feeds a
+// livestream a media segment builds it here, so the segment a consumer reads has one shape across them.
+export function makeMediaSegment(fragment: { data: Buffer; mdat: Buffer; moof: Buffer }, options: { discontinuity?: boolean } = {}): Segment {
+
+  if(options.discontinuity) {
+
+    return { data: fragment.data, discontinuity: true, mdat: fragment.mdat, moof: fragment.moof, type: "media" };
+  }
+
+  return { data: fragment.data, mdat: fragment.mdat, moof: fragment.moof, type: "media" };
 }
 
 // The one keyframe fragment and init buffer the segment-yielding double reuses across every yield. The timeshift never mutates segment bytes (it parses and concatenates
@@ -314,7 +395,7 @@ const NO_TRACKS: LivestreamDescription = { tracks: [] };
  *     false, an empty iterator, no-op reassess/dispose. The construction suites never exercise it; it exists only so the host's livestream return type-checks
  *     against the production type.
  *   - mediaSegments > 0: the ESTABLISHED segment-yielding profile - initSegment populated, state "live", whenEstablished resolves true, and an iterator yielding one init
- *     segment then mediaSegments keyframe-bearing media segments so the timeshift fills its buffer with real fMP4 the production isKeyframe parse accepts.
+ *     segment then mediaSegments keyframe-bearing media segments so the timeshift fills its buffer with real fMP4 the production findKeyframe parse accepts.
  *
  * Required, not incidental: after yielding its media segments the established iterator MUST PARK, never completing. A finite generator returns done, which ends the
  * timeshift's consumeSegments for-await, runs its finally -> finalizeSubscription -> clearBuffer, and wipes the just-filled buffer (the this.subscription?.id ===
@@ -363,7 +444,7 @@ export function makeLivestreamSubscriptionDouble(options: { description?: Livest
 
       for(let i = 0; i < mediaSegments; i++) {
 
-        yield { data: KEYFRAME_FRAGMENT.data, mdat: KEYFRAME_FRAGMENT.mdat, moof: KEYFRAME_FRAGMENT.moof, type: "media" };
+        yield makeMediaSegment(KEYFRAME_FRAGMENT);
       }
 
       // Park: await the dispose-abort so the consumer's for-await never completes and the filled buffer survives. onAbort resolves the park at once when the double is
@@ -572,27 +653,79 @@ export function makeControllableLivestreamDouble(options: { deferEstablishment?:
  * media-delegate test constructs against, so a delegate is unit-constructed with no real camera. The single boundary casts live inside TestCameraHost's constructor
  * (the doubles are not the production handle types); the host returned here is the production-interface-typed double.
  *
- * @param options - clock: an optional controllable TestClock forwarded into the makeTestNvr platform double's clock interface and re-returned, so a test holds the one
- *                  clock every delegate built against this host reads through platform.clock - the recording delegate's transmit pacing and the streaming delegate's
- *                  probesize reset among them - and advances it to fire what is due (omitted, makeTestNvr creates a fresh TestClock seeded at TEST_CLOCK_EPOCH);
+ * @param options - api: the API double the makeTestNvr context's platform is built over, handed through its sharedPlatform, a stand-in host's for a row on the
+ *                  multi-tier camera stack (omitted, makeTestNvr builds its own over the released HAP-NodeJS); clock: an optional controllable TestClock forwarded into
+ *                  the makeTestNvr platform double's clock interface and re-returned, so a test holds the one clock every delegate built against this host reads
+ *                  through platform.clock - the recording delegate's transmit pacing and the streaming delegate's probesize reset among them - and advances it to fire
+ *                  what is due (omitted, makeTestNvr creates a fresh TestClock seeded at TEST_CLOCK_EPOCH);
+ *                  codecSupport: the codec support forwarded into the makeTestNvr platform double's codecSupport interface, a real FfmpegCodecs for a live view whose
+ *                  audio encoder reads a codec, in place before the delegate is built (omitted, makeTestNvr installs its host-system stub); execProcessFactory: the
+ *                  exec-process factory injected into the makeTestNvr platform double's execProcessFactory interface, so a snapshot's FFmpeg runs and the hardware
+ *                  decoder check run through the test double the row holds (omitted, makeTestNvr installs a fresh default factory); mqtt: true to install the recording
+ *                  MQTT double on the makeTestNvr context, for a row that reads what a delegate publishes (omitted, the context has no MQTT);
  *                  recordingProcessFactory: the test recording-process factory injected into the makeTestNvr platform double's recordingProcessFactory interface, so a
- *                  transmit test's delegate constructs its FFmpeg process through the test double (omitted, makeTestNvr installs a fresh default factory); userOptions:
- *                  feature-option config strings forwarded to the makeTestNvr context's REAL FeatureOptions engine (for a later behavior test that steers a feature-gated
- *                  delegate path); the default empty context is the quiet-default host.
+ *                  transmit test's delegate constructs its FFmpeg process through the test double (omitted, makeTestNvr installs a fresh default factory);
+ *                  rtpDemuxerFactory: the RTP demuxer
+ *                  factory injected into the makeTestNvr platform double's rtpDemuxerFactory interface, so a two-way live view's delegate builds its demuxer through the
+ *                  double the row holds (omitted, makeTestNvr installs a fresh default factory); rtpPorts: the RTP port allocator installed on the makeTestNvr platform
+ *                  double, one over HBPU's probe-socket double for a row that scripts a prepare's reservations (omitted, makeTestNvr installs a real allocator);
+ *                  streamingProcessFactory: the test streaming-process factory injected into the makeTestNvr platform double's streamingProcessFactory interface, so a
+ *                  live view test's delegate constructs its FFmpeg processes through the test double the row holds (omitted, makeTestNvr installs a fresh default
+ *                  factory); userOptions: feature-option config strings forwarded to the makeTestNvr context's REAL FeatureOptions engine (for a later behavior test that
+ *                  steers a feature-gated delegate path); the default empty context is the quiet-default host.
  *
  * @returns accessory: the accessory backing the host; clock: the controllable TestClock installed on the platform double (the one clock every delegate built against
  *          this host reads, so a test advances it to release the recording delegate's transmit pacing or to fire the streaming delegate's probesize reset); controller:
  *          the AbortController behind the context's signal (abort it in suite teardown); host: the TestCameraHost double under test; logEntries: every line the
- *          construction and transmit paths logged (so a transmit test can assert on captured telemetry); nvr: the NVR double backing the context.
+ *          construction and transmit paths logged (so a transmit test can assert on captured telemetry); mqtt: the recording MQTT double where the row asked for it,
+ *          and null otherwise; nvr: the NVR double backing the context.
  */
-export function makeTestCameraHost(options: { clock?: TestClock; recordingProcessFactory?: RecordingProcessFactory; userOptions?: string[] } = {}):
-{ accessory: TestProtectAccessory; clock: TestClock; controller: AbortController; host: TestCameraHost; logEntries: readonly TestLogEntry[]; nvr: TestProtectNvr } {
+export function makeTestCameraHost(options: { api?: TestHomebridgeApi; clock?: TestClock; codecSupport?: { hostSystem: string }; execProcessFactory?: ExecProcessFactory;
+  mqtt?: boolean; recordingProcessFactory?: RecordingProcessFactory; rtpDemuxerFactory?: RtpDemuxerFactory; rtpPorts?: RtpPortAllocator;
+  streamingProcessFactory?: StreamingProcessFactory; userOptions?: string[]; } = {}): { accessory: TestProtectAccessory; clock: TestClock; controller: AbortController;
+  host: TestCameraHost; logEntries: readonly TestLogEntry[]; mqtt: Nullable<TestMqttClient>; nvr: TestProtectNvr; } {
 
   const store = new TestStateStore(makeProtectState());
-  const { clock, controller, logEntries, nvr } = makeTestNvr({ clock: options.clock, recordingProcessFactory: options.recordingProcessFactory, store,
-    userOptions: options.userOptions });
+  const { clock, controller, logEntries, mqtt, nvr } = makeTestNvr({ clock: options.clock, codecSupport: options.codecSupport,
+    execProcessFactory: options.execProcessFactory, mqtt: options.mqtt, recordingProcessFactory: options.recordingProcessFactory,
+    rtpDemuxerFactory: options.rtpDemuxerFactory, rtpPorts: options.rtpPorts, sharedPlatform: options.api ? { accessories: [], api: options.api } : undefined, store,
+    streamingProcessFactory: options.streamingProcessFactory, userOptions: options.userOptions });
   const accessory = makeTestAccessory();
   const host = new TestCameraHost({ accessory, nvr });
 
-  return { accessory, clock, controller, host, logEntries, nvr };
+  return { accessory, clock, controller, host, logEntries, mqtt, nvr };
+}
+
+/**
+ * End every FFmpeg process double the given factories built that has not ended, as a killed child ends, since a double has no child to kill: each streaming process
+ * and each one-shot run a row left running. A process's ending is read from the process itself, from exited for a streaming process and from result() for a one-shot
+ * run, each looked at after one settle, by which time an ending the row has already driven has settled. It is never read from stdin, which a caller may end while
+ * its process runs on, as the return-audio process's is ended with its session description. A pending run ended here while its own signal stands ends as failed and
+ * asks its onFailed, so a row reads its log lines before it ends through here.
+ *
+ * @param factories - The process factories whose recorded processes the row ends.
+ */
+export async function endPendingProcesses(factories: readonly (TestExecProcessFactory | TestStreamingProcessFactory)[]): Promise<void> {
+
+  const pending = new Set<TestExecProcess | TestStreamingProcess>();
+
+  for(const factory of factories) {
+
+    for(const { process } of factory.createCalls) {
+
+      const ending: Promise<unknown> = (process instanceof TestExecProcess) ? process.result() : process.exited;
+
+      pending.add(process);
+      void ending.then(() => void pending.delete(process), () => void pending.delete(process));
+    }
+  }
+
+  await settle();
+
+  for(const process of pending) {
+
+    process.exit({ exitCode: null, exitSignal: "SIGKILL" });
+  }
+
+  await settle();
 }

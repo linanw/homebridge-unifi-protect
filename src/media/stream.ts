@@ -5,32 +5,31 @@
  * This module is heavily inspired by the homebridge and homebridge-camera-ffmpeg source code. Thank you for your contributions to the HomeKit world.
  */
 import { AudioRecordingCodecType, AudioStreamingCodecType, AudioStreamingSamplerate, BackpressureWriter, FfmpegOptions,
-  FfmpegStreamingProcess, H264Level, H264Profile, HKSV_FRAGMENT_LENGTH, HbpuAbortError, MediaContainerType, RtpDemuxer, SRTPCryptoSuites, StreamRequestTypes,
-  VideoCodecType, formatBps, formatErrorMessage, formatUrlHost, guardedDispatch, isHbpuAbortReason, mqttTopic } from "homebridge-plugin-utils";
+  H264Level, H264Profile, HKSV_FRAGMENT_LENGTH, HbpuAbortError, MediaContainerType, Mp4FrameFeed, SRTPCryptoSuites,
+  StreamRequestTypes, VideoCodecType, formatBps, formatErrorMessage, formatUrlHost, guardedDispatch, isHbpuAbortReason } from "homebridge-plugin-utils";
 import type { CameraController, CameraControllerOptions, CameraStreamingDelegate, HAP, PrepareStreamCallback, PrepareStreamRequest, PrepareStreamResponse, Resolution,
   SnapshotRequest, SnapshotRequestCallback, StartStreamRequest, StreamRequestCallback, StreamingRequest } from "homebridge";
-import type { Clock, HomebridgePluginLogging, IpFamily, Nullable, PortReservation } from "homebridge-plugin-utils";
+import type { Clock, HomebridgePluginLogging, IpFamily, Nullable, PortReservation, RtpDemuxerHandle, StreamingProcess } from "homebridge-plugin-utils";
 import type { ControllerIdentity, StreamingDelegate, StreamingDelegateFactory } from "./stream-delegate.ts";
-import { HARDWARE_TRANSCODE_MARKER, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_API_IDR_INTERVAL, PROTECT_LIVE_VIEW_START_DEADLINE_MS,
+import { DELEGATE_LINES, controllerIdentityOf, isCleanTalkbackStop, lightPackageFlashlight, recordingAdvertisementOf, streamingSamplerates } from "./stream-delegate.ts";
+import { HARDWARE_TRANSCODE_MARKER, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVE_VIEW_START_DEADLINE_MS,
   PROTECT_PROBESIZE_OVERRIDE_MAX, PROTECT_PROBESIZE_OVERRIDE_PERMANENT_THRESHOLD, PROTECT_PROBESIZE_OVERRIDE_RESET_MS,
   PROTECT_TIMESHIFT_BUFFER_MAXDURATION } from "../settings.ts";
-import { ProtectReservedNames, isPackageCameraContext } from "../types.ts";
-import { controllerIdentityOf, recordingAdvertisementOf, streamingSamplerates } from "./stream-delegate.ts";
 import { resolveChannelRequest, resolveTranscodeDecision, resolveVideoEncoding } from "./stream-encode-policy.ts";
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
 import type { ChannelProfile } from "./resolution.ts";
 import type { LivestreamSubscription } from "./livestream.ts";
-import { ProtectAbortedError } from "unifi-protect";
 import type { ProtectCameraHost } from "./camera-host.ts";
-import type { ProtectNvr } from "../nvr/nvr.ts";
 import type { ProtectPlatform } from "../platform.ts";
 import { ProtectRecordingDelegate } from "./record.ts";
 import { ProtectSnapshot } from "./snapshot.ts";
-import { ProtectStreamingFfmpegProcess } from "./stream-ffmpeg-process.ts";
+import { ProtectTierDelegate } from "./stream-tier.ts";
 import { ProtectTimeshiftSupervisor } from "./timeshift-supervisor.ts";
+import type { SnapshotSource } from "./timeshift.ts";
 import type { TalkbackSession } from "unifi-protect";
+import { isPackageCameraContext } from "../types.ts";
+import { liveViewOnFailed } from "./stream-ffmpeg-process.ts";
 import { logLivestreamIterationError } from "./livestream.ts";
-import { mqttTopics } from "../mqtt.ts";
 import { resolveSessionSource } from "./stream-source-policy.ts";
 
 interface OngoingSessionEntry {
@@ -38,8 +37,6 @@ interface OngoingSessionEntry {
   // The per-session AbortController. Aborting it is the single teardown convergence point: it fans out to the demuxer, every FFmpeg, the backpressure writer, the
   // talkback session, and (via its signal) the livestream subscription.
   abortController: AbortController;
-  ffmpeg: FfmpegStreamingProcess[];
-  rtpDemuxer: Nullable<RtpDemuxer>;
   rtpPortReservations: PortReservation[];
   talkback?: TalkbackSession;
   toggleLight?: boolean;
@@ -67,7 +64,7 @@ interface SessionInfo {
   hasAudioSupport: boolean;
 
   // RTP demuxer needed for two-way audio.
-  rtpDemuxer: Nullable<RtpDemuxer>;
+  rtpDemuxer: Nullable<RtpDemuxerHandle>;
 
   // RTP port reservations.
   rtpPortReservations: PortReservation[];
@@ -87,15 +84,6 @@ interface SessionInfo {
 
   // RTP synchronization source.
   videoSSRC: number;
-}
-
-// Classify a talkback teardown as a clean stop rather than a fault: either the session's own AbortController fired (our own teardown), or the shipped typed caller-abort
-// surfaced. Three talkback-adjacent failure sites in startStream - the RTP-demuxer mediaReady wait, the open-call catch, and the in-flight send catch - consume this one
-// definition, so the clean-versus-fault decision lives in a single place. The signal.aborted arm is required, not the error type alone: a clean send-stop rejects with
-// ProtectNetworkError rather than ProtectAbortedError, because the shared signal's abort listener races ahead of send's own onAbort.
-function isCleanTalkbackStop(error: unknown, signal: AbortSignal): boolean {
-
-  return signal.aborted || (error instanceof ProtectAbortedError);
 }
 
 /* One camera's probesize self-tuning: how many bytes FFmpeg is told to analyze before it may act on a stream, raised whenever FFmpeg gives up trying to make sense of
@@ -195,7 +183,6 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
   private readonly hap: HAP;
   public hksv: Nullable<ProtectRecordingDelegate>;
   public readonly log: HomebridgePluginLogging;
-  private readonly nvr: ProtectNvr;
   private ongoingSessions: Map<string, OngoingSessionEntry>;
   private pendingSessions: Map<string, SessionInfo>;
   public readonly platform: ProtectPlatform;
@@ -220,7 +207,6 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     this.hap = protectCamera.api.hap;
     this.hksv = null;
     this.log = protectCamera.log;
-    this.nvr = protectCamera.nvr;
     this.ongoingSessions = new Map();
     this.protectCamera = protectCamera;
     this.pendingSessions = new Map();
@@ -374,42 +360,14 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     this.controller = new this.hap.CameraController(options);
   }
 
-  // HomeKit image snapshot request handler. HomeKit invokes this without awaiting the returned value, so the async work is routed through guardedDispatch: a fault never
-  // floats as an unhandled rejection, and when HomeKit supplied a callback it is answered exactly once (a fault before the answer is delivered to HomeKit through the
-  // callback itself). The callback is optional here - an internal MQTT-only snapshot omits it - so we take the callback overload when it is present and the callback-less
-  // overload when it is not.
+  // HomeKit image snapshot request handler, and the MQTT snapshot set's, answered and published by the camera's snapshot acquisition.
   public handleSnapshotRequest(request?: SnapshotRequest, callback?: SnapshotRequestCallback): void {
 
-    if(callback) {
-
-      guardedDispatch({ callback, handler: (answer) => this.acquireAndPublishSnapshot(request, answer), label: "snapshot request", log: this.log });
-
-      return;
-    }
-
-    guardedDispatch({ handler: () => this.acquireAndPublishSnapshot(request), label: "snapshot request", log: this.log });
+    this.snapshot.handleRequest(request, callback);
   }
 
-  // Acquire a snapshot and publish it to MQTT. Answers the supplied callback (when HomeKit provided one) with the image or a retrieval failure, then publishes the
-  // snapshot as a data URL. Shared by both handleSnapshotRequest dispatch branches so the acquisition and publish path is written once.
-  private async acquireAndPublishSnapshot(request?: SnapshotRequest, answer?: SnapshotRequestCallback): Promise<void> {
-
-    const snapshot = await this.snapshot.getSnapshot(request);
-
-    // No snapshot was returned - we're done here.
-    if(!snapshot) {
-
-      answer?.(new Error(this.protectCamera.accessoryName + ": Unable to retrieve a snapshot"));
-
-      return;
-    }
-
-    // Return the image to HomeKit.
-    answer?.(undefined, snapshot);
-
-    // Publish the snapshot as a data URL to MQTT, if configured.
-    this.nvr.mqtt?.publishGuarded(mqttTopic(this.protectCamera.mac, mqttTopics.snapshot.topic), "data:image/jpeg;base64," + snapshot.toString("base64"));
-  }
+  // What the newest keyframe comes from: the standing buffer.
+  public readonly keyframeSource = "timeshift buffer";
 
   // Prepare to launch the video stream. HomeKit invokes this without awaiting, so the async preparation is routed through guardedDispatch: a fault never floats and the
   // callback is answered exactly once (a fault before the response is delivered to HomeKit through the callback itself).
@@ -460,10 +418,11 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
 
     if(!hasAudioSupport) {
 
-      this.log.info("Audio support disabled.%s", isAudioEnabled ? " A version of FFmpeg that is compiled with fdk_aac support is required to support audio." : "");
+      this.log.info(DELEGATE_LINES.audioDisabled + "%s",
+        isAudioEnabled ? " A version of FFmpeg that is compiled with fdk_aac support is required to support audio." : "");
     }
 
-    let rtpDemuxer: Nullable<RtpDemuxer> = null;
+    let rtpDemuxer: Nullable<RtpDemuxerHandle> = null;
     let audioIncomingPort = -1;
     let audioIncomingRtcpPort: number;
     let audioIncomingRtpPort = -1;
@@ -482,8 +441,8 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
         audioIncomingRtpPort = (await reservePort(request.addressVersion, 2)).port;
 
         // Setup the RTP demuxer for two-way audio scenarios. The talkback URL is negotiated separately: camera.talkback() resolves it in startStream.
-        rtpDemuxer = new RtpDemuxer({ clock: this.platform.clock, inputPort: audioIncomingPort, ipFamily: request.addressVersion, log: this.log,
-          rtcpPort: audioIncomingRtcpPort, rtpPort: audioIncomingRtpPort, signal: abortController.signal });
+        rtpDemuxer = this.platform.rtpDemuxerFactory.create({ clock: this.platform.clock, inputPort: audioIncomingPort, ipFamily: request.addressVersion,
+          log: this.log, rtcpPort: audioIncomingRtcpPort, rtpPort: audioIncomingRtpPort, signal: abortController.signal });
       }
 
       // Setup our video plumbing.
@@ -563,13 +522,45 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     callback(undefined, response);
   }
 
-  // Consume Segments from a livestream subscription and write them through to FFmpeg via the supplied BackpressureWriter. FFmpeg needs a valid fMP4 header before any
-  // MOOF/MDAT data, so we prepend the header exactly once on the first media: either the pre-existing timeshift buffer slice (which already contains the init segment
-  // followed by recent frames) or the subscription's cached init segment data on its own. The unifi-protect library's pool yields the init as its own Segment, so we
-  // SKIP the init-typed segment here (writing both the prepended init data and the init segment would double-write the fMP4 header and corrupt FFmpeg's -f mp4 input)
-  // and consume the cached initSegment.data instead. Error classification is centralised in logLivestreamIterationError so every livestream consumer uses identical
-  // phrasing.
-  private async consumeStreamSegments(ffmpegStream: ProtectStreamingFfmpegProcess, subscription: LivestreamSubscription, segmentWriter: BackpressureWriter,
+  // Build the frame feed a buffer-backed live view writes FFmpeg's input through, over that session's writer and on the platform's clock, the one that writer paces
+  // on...the feed times each fragment's start and the writer holds it, so the two have to read the same time. A fragment whose video the feed cannot read frame by
+  // frame is written whole, which costs the live view its smoothness but never its stream, so we say so at warn. A fragment with no video in it has no frames to pace
+  // and loses nothing by going whole, so it is noted at debug alone. The feed reports each reason once per header it is handed, and each live view hands its own feed
+  // one header, so each line comes once per live view with no state of our own to clear.
+  private createFrameFeed(writer: BackpressureWriter): Mp4FrameFeed {
+
+    return new Mp4FrameFeed(writer, {
+
+      clock: this.platform.clock,
+      onUnpaced: (_fragment, reason): void => {
+
+        if(reason === "no-video") {
+
+          this.log.debug("A livestream fragment with no video in it was sent to HomeKit as it arrived.");
+
+          return;
+        }
+
+        this.log.warn("Some of this camera's video could not be read frame by frame, so it was sent to HomeKit as it arrived. " +
+          "Live views may look less smooth.");
+      }
+    });
+  }
+
+  /* Consume Segments from a livestream subscription and feed them to FFmpeg through the supplied frame feed. FFmpeg needs a valid fMP4 header before any MOOF/MDAT
+   * data, so we write the header whole, exactly once, on the first media: either the pre-existing timeshift buffer slice (which already contains the init segment
+   * followed by recent frames) or the subscription's cached init segment data on its own. The unifi-protect library's pool yields the init as its own Segment, so we
+   * SKIP the init-typed segment here (writing both the header and the init segment would double-write the fMP4 header and corrupt FFmpeg's -f mp4 input) and
+   * consume the cached initSegment.data instead. Error classification is centralised in logLivestreamIterationError so every livestream consumer uses identical
+   * phrasing.
+   *
+   * Every media fragment after the header reaches FFmpeg as its video frames, the first when the video's own time says it is due and each later one a frame's
+   * duration after the one before it. FFmpeg passes a frame on as soon as its bytes arrive, so a fragment written whole would leave FFmpeg as a burst of frames and
+   * then a gap, and a viewer would see the motion stutter at every fragment. No write is awaited: the feed times each fragment from the moment it is handed over, and
+   * a fragment still holding frames gives them up once the one behind it is due, so issuing each fragment the moment it arrives keeps a late fragment from making
+   * every fragment after it late too.
+   */
+  private async consumeStreamSegments(ffmpegStream: StreamingProcess, subscription: LivestreamSubscription, feed: Mp4FrameFeed,
     tsBuffer: Nullable<Buffer>): Promise<void> {
 
     let headerWritten = false;
@@ -614,12 +605,13 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
             return;
           }
 
-          void segmentWriter.write(header).catch((error: unknown) => this.log.debug("Live stream backpressure write dropped.", { error }));
+          void feed.writeHeader(header).catch((error: unknown) => this.log.debug("Live stream backpressure write dropped.", { error }));
         }
 
-        // Write the media fragment. The homebridge-plugin-utils write() returns a typed-rejecting Promise; the .catch (debug) swallows BackpressureClosedStreamError /
-        // signal.reason on teardown (the common case when FFmpeg exits mid-write). No highWaterMark (unbounded) and no segment-count accounting, unlike HKSV.
-        void segmentWriter.write(segment.data).catch((error: unknown) => this.log.debug("Live stream backpressure write dropped.", { error }));
+        // Feed the media fragment as its frames, without awaiting it. The feed's write returns a typed-rejecting Promise; the .catch (debug) swallows
+        // BackpressureClosedStreamError / signal.reason on teardown (the common case when FFmpeg exits mid-write), when the frames of a fragment still waiting their turn
+        // are dropped. No highWaterMark (unbounded) and no segment-count accounting, unlike HKSV.
+        void feed.writeFragment(segment.data).catch((error: unknown) => this.log.debug("Live stream backpressure write dropped.", { error }));
       }
     } catch(error) {
 
@@ -695,10 +687,10 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       void this.timeshift?.reconcile();
     }
 
-    // useTsb is captured as the streaming subclass's per-session suppressLivestreamApiErrors flag and drives the pooled-input pipeline below; both buffer-backed sources
-    // set it. The channel profile is seeded per source in one place: the running buffer's channel for "buffer", the substrate policy's channel for the transient
-    // "bufferDegraded" API session (so no direct-RTSP option leaks into it and the socket lands on the key the buffer revives onto), and left null for the direct-RTSP
-    // selection below otherwise.
+    // useTsb is the live view's per-session suppressLivestreamApiErrors flag, which its answer to a failed FFmpeg reads, and drives the pooled-input pipeline below;
+    // each buffer-backed source sets it. The channel profile is seeded per source in one place: the running buffer's channel for "buffer", the substrate policy's
+    // channel for the transient "bufferDegraded" API session (so no direct-RTSP option leaks into it and the socket lands on the key the buffer revives onto), and left
+    // null for the direct-RTSP selection below otherwise.
     let useTsb: boolean;
     let channelProfile: Nullable<ChannelProfile>;
 
@@ -765,10 +757,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
 
       channelBitrate: channelProfile.channel.bitrate / 1000,
       channelFps: channelProfile.channel.fps,
-      cpuGeneration: this.platform.codecSupport.cpuGeneration,
-      hostSystem: this.platform.codecSupport.hostSystem,
       isHighLatency,
-      isPackageCamera: isPackageCameraContext(this.protectCamera.accessory.context),
       isTranscoding,
       requestBitrate: request.video.max_bit_rate,
       requestFps: request.video.fps,
@@ -785,29 +774,30 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     // If we are streaming the package camera, and it's dark outside, activate the flashlight on the camera. We record that on the session itself so the single
     // prepared-session disposal path can turn it back off on any failed start, and stopStream can turn it off on a normal stop - the session field is the one record of
     // the toggle.
-    if(isPackageCameraContext(this.protectCamera.accessory.context)) {
+    if(lightPackageFlashlight(this.protectCamera)) {
 
-      const flashlightService = this.protectCamera.accessory.getServiceById(this.hap.Service.Lightbulb, ProtectReservedNames.LIGHTBULB_PACKAGE_FLASHLIGHT);
-
-      // If we're already on, we assume the user's activated it and we'll leave it untouched. Otherwise, we'll toggle it on and off when we begin and end streaming.
-      if(this.protectCamera.ufp.isDark && flashlightService && !flashlightService.getCharacteristic(this.hap.Characteristic.On).value) {
-
-        // The camera runs the flashlight's own set body, past the refusal a HomeKit write meets.
-        this.protectCamera.driveFlashlight(true);
-        sessionInfo.toggleLight = true;
-      }
+      sessionInfo.toggleLight = true;
     }
 
     // If we have the timeshift buffer enabled, and we've selected the same quality for the livestream as our timeshift buffer, we use the timeshift buffer to
     // significantly accelerate our livestream startup. Using the timeshift buffer provides advantages:
     //
-    // - Since we typically have several seconds of video already queued up in the timeshift buffer, FFmpeg will get a significant speed up in startup performance.
-    //   FFmpeg takes time at the beginning of each session to analyze the input before allowing you to perform any action. By using the timeshift buffer, we're able to
-    //   give FFmpeg all that data right at the beginning, effectively reducing that startup time to the point of being imperceptible.
+    // - FFmpeg analyzes the start of each session's input, up to its probe size, before allowing you to perform any action, and the live fragments arrive a frame at a
+    //   time. The buffer's preload hands FFmpeg the init segment and the recent fragments from the latest keyframe that leaves it at least a probe size of video, all at
+    //   once, so the analysis finishes without waiting on the camera and FFmpeg has as little older video as possible to work through before it shows the present. A
+    //   high latency session takes the buffer's whole window instead, the init segment and the last PROTECT_LIVESTREAM_API_IDR_INTERVAL seconds of fragments wherever
+    //   their keyframes sit. The buffer's livePreload states what each start is for.
     //
     // - Since we are using an already existing connection to the Protect controller, we don't need to create another connection which incurs an additional delay, as well
     //   as a resource hit on the Protect controller.
-    const tsBuffer: Nullable<Buffer> = useTsb ? (this.timeshift?.buffer.getLast(PROTECT_LIVESTREAM_API_IDR_INTERVAL * 1000) ?? null) : null;
+    const tsBuffer: Nullable<Buffer> = useTsb ? (this.timeshift?.buffer.livePreload(this.probesize, { wholeWindow: isHighLatency }) ?? null) : null;
+
+    // Note what this live view starts from: the preload's size beside the probe size FFmpeg is given below, the floor the buffer holds a preload to unless the view
+    // takes its whole window.
+    if(tsBuffer) {
+
+      this.log.debug("Live view preload.", { bytes: tsBuffer.length, probesize: this.probesize });
+    }
 
     // -hide_banner                     Suppress printing the startup banner in FFmpeg.
     // -nostats                         Suppress printing progress reports while encoding in FFmpeg.
@@ -1021,18 +1011,18 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       ffmpegArgs.push("-loglevel", "level+debug");
     }
 
-    // Combine everything and start an instance of FFmpeg. The video health watchdog (returnPort) is supplied ONLY for non-two-way-audio sessions: a two-way-audio
-    // session demuxes its packet flow externally, so arming the internal 5-second inbound-silence watchdog there would risk a false force-stop on every two-way live
-    // view. The homebridge-plugin-utils process spawns the child synchronously on construction. The subclass implements failed-teardown logging (benign-API
-    // suppression gated on useTsb, plus probesize self-tuning) through the logFailedTeardown hook.
-    const ffmpegStream = new ProtectStreamingFfmpegProcess(this.ffmpegOptions, {
+    // Combine everything and start an instance of FFmpeg through the platform's streaming process factory. The video health watchdog (returnPort) is supplied ONLY for
+    // non-two-way-audio sessions: a two-way-audio session demuxes its packet flow externally, so arming the internal 5-second inbound-silence watchdog there would risk
+    // a false force-stop on every two-way live view. The production factory's process spawns the child synchronously on construction. A failed FFmpeg is answered by
+    // liveViewOnFailed, which suppresses a known livestream API hiccup on a buffer-backed view and self-tunes the probe size. No onTimeout is handed, so a watchdog
+    // timeout keeps HBPU's warning.
+    const ffmpegStream = this.platform.streamingProcessFactory.create(this.ffmpegOptions, {
 
       args: ffmpegArgs,
-      onProbesizeError: (): void => this.adjustProbeSize(),
+      onFailed: liveViewOnFailed({ log: this.log, onProbesizeError: (): void => this.adjustProbeSize(), suppressLivestreamApiErrors: useTsb }),
       returnPort: (sessionInfo.hasAudioSupport && this.protectCamera.hints.twoWayAudio) ? undefined :
         { ipFamily: sessionInfo.addressVersion, port: sessionInfo.videoReturnPort },
-      signal: sessionInfo.abortController.signal,
-      suppressLivestreamApiErrors: useTsb
+      signal: sessionInfo.abortController.signal
     });
 
     // Bridge FFmpeg's ready signal to HomeKit's StreamRequestCallback, exactly once, for all input sources. ready resolves on FFmpeg's first stderr byte regardless
@@ -1066,8 +1056,9 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
 
     if(useTsb) {
 
-      // Feed segments to FFmpeg with backpressure handling...if FFmpeg can't keep up, segments are queued and written when it's ready.
-      segmentWriter = new BackpressureWriter(() => ffmpegStream.stdin, { signal: sessionInfo.abortController.signal });
+      // Write FFmpeg's input with backpressure handling...if FFmpeg can't keep up, writes are queued and go out when it's ready. The writer holds each fragment's frames
+      // on the platform's clock until they are due, and it stays in segmentWriter because the bridge above aborts it when FFmpeg exits.
+      segmentWriter = new BackpressureWriter(() => ffmpegStream.stdin, { clock: this.platform.clock, signal: sessionInfo.abortController.signal });
 
       // Subscribe to the pooled livestream via the camera interface. This call is synchronous and returns the subscription handle immediately; the underlying connection
       // begins establishing in the background. We start consuming segments below within the same synchronous frame, before any asynchronous segment can be delivered.
@@ -1081,8 +1072,8 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       // (double controller load, broken self-heal/discontinuity coupling).
       subscription = this.protectCamera.livestream(channelProfile, { signal: sessionInfo.abortController.signal, urgency: () => PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS });
 
-      // Drive the segment iterator in the background.
-      void this.consumeStreamSegments(ffmpegStream, subscription, segmentWriter, tsBuffer);
+      // Drive the segment iterator in the background, feeding FFmpeg through a frame feed over the writer.
+      void this.consumeStreamSegments(ffmpegStream, subscription, this.createFrameFeed(segmentWriter), tsBuffer);
 
       /* Wait for the session to establish, within the live view's start deadline. HomeKit's answer comes from the FFmpeg ready bridge above, and FFmpeg says nothing
        * until video reaches it, so a livestream that never delivers would otherwise hold HomeKit's request until HAP times it out. The deadline is measured from
@@ -1119,8 +1110,6 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     this.ongoingSessions.set(request.sessionID, {
 
       abortController: sessionInfo.abortController,
-      ffmpeg: [ffmpegStream],
-      rtpDemuxer: sessionInfo.rtpDemuxer,
       rtpPortReservations: sessionInfo.rtpPortReservations,
       toggleLight: sessionInfo.toggleLight
     });
@@ -1172,13 +1161,15 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     // -codec:a               Decode AAC input using the specified decoder.
     // -i pipe:0              Read input from standard input.
     // -map 0:a:0             Select the single incoming audio track from the SDP input before re-encoding it.
-    // -codec:a               Encode to AAC. This format is set by Protect.
+    // -codec:a               Encode to AAC-LC, the format Protect sets, at the encoder's variable bitrate.
     // -flags +global_header  Sets the global header in the bitstream.
     // -ar                    Sets the audio rate to what Protect is expecting.
-    // -b:a                   Bitrate to use for this audio stream based on what HomeKit is providing us.
     // -ac                    Sets the channel layout of the audio stream based on what Protect is expecting.
     // -f adts                Transmit an ADTS stream.
     // pipe:1                 Output the ADTS stream to standard output.
+    //
+    // We leave the bitrate to the encoder rather than handing it HomeKit's maximum. That figure describes the low-delay audio HomeKit sends us...holding AAC-LC to it at
+    // the speaker's rate strips the upper frequencies from the voice, and it plays muffled at the camera.
     const ffmpegReturnAudioCmd = [
 
       "-hide_banner",
@@ -1188,10 +1179,9 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       "-codec:a", this.ffmpegOptions.audioDecoder,
       "-i", "pipe:0",
       "-map", "0:a:0",
-      ...this.ffmpegOptions.audioEncoder(),
+      ...this.ffmpegOptions.audioEncoder({ codec: AudioRecordingCodecType.AAC_LC }),
       "-flags", "+global_header",
       "-ar", this.protectCamera.ufp.talkbackSettings.samplingRate.toString(),
-      "-b:a", request.audio.max_bit_rate.toString() + "k",
       "-ac", this.protectCamera.ufp.talkbackSettings.channels.toString(),
       "-f", "adts"
     ];
@@ -1256,14 +1246,12 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       }
     }
 
-    // Fire up the return-audio FFmpeg and start processing the incoming audio. This is constructed UNCONDITIONALLY: the twoWayAudioDirect path needs it to push
-    // udp://camera, and the controller-relayed path drains its ADTS stdout into the talkback session. It uses the plain FfmpegStreamingProcess (no returnPort
-    // watchdog because it is outbound, and no subclass suppression/probesize because that is a livestream-API concern). The homebridge-plugin-utils process spawns
-    // on construction, so stdin is available immediately for the SDP.
-    const ffmpegReturnAudio = new FfmpegStreamingProcess(this.ffmpegOptions, { args: ffmpegReturnAudioCmd, signal: sessionInfo.abortController.signal });
-
-    // Setup housekeeping for the twoway FFmpeg session.
-    this.ongoingSessions.get(request.sessionID)?.ffmpeg.push(ffmpegReturnAudio);
+    // Fire up the return-audio FFmpeg through the platform's streaming process factory and start processing the incoming audio. This is constructed UNCONDITIONALLY:
+    // the twoWayAudioDirect path needs it to push udp://camera, and the controller-relayed path drains its ADTS stdout into the talkback session. It carries no
+    // returnPort watchdog because it is outbound, and no ending callback because the livestream API's hiccups and the probe size are the live view's concerns, so a
+    // failure gets HBPU's full report. The production factory's process spawns on construction, so stdin is available immediately for the SDP.
+    const ffmpegReturnAudio = this.platform.streamingProcessFactory.create(this.ffmpegOptions,
+      { args: ffmpegReturnAudioCmd, signal: sessionInfo.abortController.signal });
 
     // Feed the SDP session description to FFmpeg on stdin.
     ffmpegReturnAudio.stdin.end(sdpReturnAudio + "\n");
@@ -1294,12 +1282,12 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
           // an error. The shared predicate owns the clean-versus-fault decision.
           if(isCleanTalkbackStop(error, sessionInfo.abortController.signal)) {
 
-            this.log.debug("Return audio channel closed.", { error });
+            this.log.debug(DELEGATE_LINES.talkbackClosed, { error });
 
             return;
           }
 
-          this.log.error("The return audio channel encountered an error: %s.", formatErrorMessage(error));
+          this.log.error(DELEGATE_LINES.talkbackFaulted, formatErrorMessage(error));
         }).finally(() => void tb[Symbol.asyncDispose]());
       } catch(error) {
 
@@ -1308,10 +1296,10 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
         // negotiation or open failure) keeps the error path. Either way we continue without talkback.
         if(isCleanTalkbackStop(error, sessionInfo.abortController.signal)) {
 
-          this.log.info("The talkback connection was stopped.");
+          this.log.info(DELEGATE_LINES.talkbackStopped);
         } else {
 
-          this.log.error("Unable to connect to the return audio channel: %s.", formatErrorMessage(error));
+          this.log.error(DELEGATE_LINES.talkbackOpenFailed, formatErrorMessage(error));
         }
       }
     }
@@ -1410,7 +1398,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
         }
 
         // Inform the user.
-        this.log.info("Stopped video streaming session.");
+        this.log.info(DELEGATE_LINES.streamingStopped);
 
         // Release our port reservations. Disposal is a pure in-memory release that resolves on the same microtask (no I/O), so the fire-and-forget keeps stopStream
         // synchronous.
@@ -1504,6 +1492,24 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
   public get probesize(): number {
 
     return this.probesizeTuning.effective;
+  }
+
+  // Whether HomeKit has recording switched on, which the recording delegate holds as HomeKit last set it. A camera that cannot back HKSV has no recording delegate.
+  public get isRecordingEnabled(): boolean {
+
+    return this.hksv?.isRecording ?? false;
+  }
+
+  // Whether a recording is being sent to HomeKit, which the recording delegate knows from its own transmit.
+  public get isRecordingTransmitting(): boolean {
+
+    return this.hksv?.isTransmitting ?? false;
+  }
+
+  // The newest keyframe for a snapshot, which the standing buffer answers with its freshness-aware snapshot source.
+  public latestKeyframe(): SnapshotSource {
+
+    return this.timeshift?.buffer.snapshotSource() ?? { kind: "empty" };
   }
 }
 
@@ -1599,9 +1605,11 @@ export function isFfmpegVerbose(host: Pick<ProtectCameraHost, "hasFeature" | "pl
   return host.hasFeature("Log.FFmpeg") || host.hasFeature("Debug.Video.FFmpeg") || host.platform.config.verboseFfmpeg;
 }
 
-// The production StreamingDelegateFactory: builds the concrete FFmpeg-backed delegate. The platform holds this typed as the abstraction; a test platform substitutes a
-// stub. The factory's create is exactly a constructor call, so wiring construction through it is behavior-neutral.
+// The production StreamingDelegateFactory: builds the delegate on HAP-NodeJS's multi-tier camera stack for a camera holding that decision, and the concrete FFmpeg-backed
+// delegate for every other camera. The platform holds this typed as the abstraction; a test platform substitutes a stub. The factory's create is exactly a constructor
+// call, so wiring construction through it is behavior-neutral, and a throw from the constructor it calls reaches the caller as it is.
 export const streamingDelegateFactory: StreamingDelegateFactory = {
 
-  create: (camera: ProtectCameraHost, derived: AdvertisedStreams): StreamingDelegate => new ProtectStreamingDelegate(camera, derived.resolutions, derived)
+  create: (camera: ProtectCameraHost, derived: AdvertisedStreams): StreamingDelegate => camera.usesTierStack ? new ProtectTierDelegate(camera, derived) :
+    new ProtectStreamingDelegate(camera, derived.resolutions, derived)
 };

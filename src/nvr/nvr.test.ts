@@ -24,10 +24,10 @@
  */
 import { ACCESSORY_SAVE_WINDOW_MS, APIEvent, retry } from "homebridge-plugin-utils";
 import type { ConnectFailure, ConnectFailureType } from "./nvr-policy.ts";
-import type { ConnectOptions, ProtectCameraConfig, ProtectClient, ProtectLogging, ProtectNvrConfig } from "unifi-protect";
+import type { ConnectOptions, ProtectCameraConfig, ProtectClient, ProtectLogging, ProtectNvrConfig, ProtectSensorConfig } from "unifi-protect";
 import { G2_PRO_CHANNELS, G6_PRO_ENTRY_CHANNELS } from "../camera.fixtures.ts";
 import { PROTECT_DEVICE_REMOVAL_DELAY_INTERVAL, PROTECT_NVR_REBOOT_CONFIRM_GRACE_MS, PROTECT_NVR_REBOOT_INTERVAL, PROTECT_NVR_REBOOT_MIN_INTERVAL,
-  PROTECT_NVR_REMOVAL_STABILITY_WINDOW } from "../settings.ts";
+  PROTECT_NVR_REBOOT_RECENCY_MS, PROTECT_NVR_REMOVAL_STABILITY_WINDOW } from "../settings.ts";
 import { PROTECT_REBOOT_ANTICIPATION_WINDOW_MS, PROTECT_RECOVERY_BACKOFF_KNOWN_MS, PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS, PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS,
   PROTECT_RECOVERY_STEADY_INTERVAL_MS, ProtectAbortedError, ProtectAuthError, ProtectAuthorizationError, ProtectBootstrapError, ProtectCertificateError,
   ProtectConfigurationError, ProtectNetworkError, ProtectProtocolError, ProtectRequestError, ProtectStallError, ProtectThrottledError, ProtectTimeoutError,
@@ -42,6 +42,7 @@ import { TestClock, TestMqttClient, TestMqttClientFactory, assertNoUnhandledReje
 import type { TestHomebridgeApi, TestLogEntry } from "homebridge-plugin-utils/testing";
 import { TestStateStore, accessoryUuid, makeProtectState, makeTestAccessory } from "../testing.helpers.ts";
 import { describe, test } from "node:test";
+import { makeCameraConfig, makeSensorConfig } from "../devices/testing.helpers.ts";
 import type { Nullable } from "homebridge-plugin-utils";
 import { NvrHealth } from "./nvr-health.ts";
 import type { NvrPhase } from "./nvr.ts";
@@ -50,7 +51,6 @@ import { ProtectCamera } from "../devices/cameras/camera.ts";
 import { ProtectNvr } from "./nvr.ts";
 import type { TestProtectNvr } from "./testing.helpers.ts";
 import assert from "node:assert/strict";
-import { makeCameraConfig } from "../devices/testing.helpers.ts";
 import { once } from "node:events";
 
 // The instant each health observer's test clock starts at, so the sliding window is driven by the test rather than wall time. Any nonzero epoch serves: the rows stamp
@@ -698,10 +698,10 @@ describe("livestream disruption gating", () => {
     const latch = createLivestreamEpisodeLatch();
 
     latch.record("key1", "camA", true);
-    assert.equal(latch.consume("key1"), true);
+    assert.equal(latch.consume("key1").quiet, true);
 
     // The first consume drained the slot, so a second consume of the same key sees no entry and defaults to the loud, genuine-drop level.
-    assert.equal(latch.consume("key1"), false);
+    assert.equal(latch.consume("key1").quiet, false);
   });
 
   // An unrecorded key (a recovery with no matching interruption, e.g. a foreign controller's key our guard never recorded) defaults to the loud level, and an explicitly
@@ -710,10 +710,10 @@ describe("livestream disruption gating", () => {
 
     const latch = createLivestreamEpisodeLatch();
 
-    assert.equal(latch.consume("absent"), false);
+    assert.equal(latch.consume("absent").quiet, false);
 
     latch.record("key1", "camA", false);
-    assert.equal(latch.consume("key1"), false);
+    assert.equal(latch.consume("key1").quiet, false);
   });
 
   // A single camera can run concurrent livestream sessions under distinct pool keys (e.g. an HKSV record channel and a Home-app live view on another lens). Per-key
@@ -726,8 +726,8 @@ describe("livestream disruption gating", () => {
     latch.record("camA:0", "camA", true);
     latch.record("camA:1", "camA", false);
 
-    assert.equal(latch.consume("camA:0"), true);
-    assert.equal(latch.consume("camA:1"), false);
+    assert.equal(latch.consume("camA:0").quiet, true);
+    assert.equal(latch.consume("camA:1").quiet, false);
   });
 
   // forgetCamera reclaims every entry for the named camera (the removal-chokepoint cleanup that prevents a started-but-never-recovered episode from leaking) and leaves
@@ -741,8 +741,8 @@ describe("livestream disruption gating", () => {
 
     latch.forgetCamera("camA");
 
-    assert.equal(latch.consume("camA:0"), false);
-    assert.equal(latch.consume("camB:0"), true);
+    assert.equal(latch.consume("camA:0").quiet, false);
+    assert.equal(latch.consume("camB:0").quiet, true);
   });
 
   // A re-used key records over the prior slot, so a recovery reads the current episode's classification, never a stale one from a prior episode sharing the same key.
@@ -753,7 +753,29 @@ describe("livestream disruption gating", () => {
     latch.record("camA:0", "camA", true);
     latch.record("camA:0", "camA", false);
 
-    assert.equal(latch.consume("camA:0"), false);
+    assert.equal(latch.consume("camA:0").quiet, false);
+  });
+
+  // A narration is held on an open episode alone and comes back with that episode's one read. A key with no open episode holds nothing, which is how its caller knows
+  // to say the line at once, and a new episode for the key starts with nothing held.
+  test("the latch holds a narration on an open episode alone, hands it back once, and drops it when the key is recorded again", () => {
+
+    const latch = createLivestreamEpisodeLatch();
+    const say = (): void => { /* A marker the row compares by reference. */ };
+
+    assert.equal(latch.holdNarration("absent", say), false, "nothing is held for a key with no open episode");
+
+    latch.record("key1", "camA", false);
+
+    assert.equal(latch.holdNarration("key1", say), true, "an open episode holds it");
+    assert.equal(latch.consume("key1").narration, say, "the read hands back what was held");
+    assert.equal(latch.consume("key1").narration, null, "and drains it");
+
+    latch.record("key1", "camA", false);
+    latch.holdNarration("key1", say);
+    latch.record("key1", "camA", false);
+
+    assert.equal(latch.consume("key1").narration, null, "a new episode for the key starts with nothing held");
   });
 });
 
@@ -2145,14 +2167,15 @@ interface LoggedInRoot {
   store: TestStateStore;
 }
 
-// What a row logs a root in with: the accessories restored onto the bridge, the camera records in the store, the MQTT a row asks for with how its double stands, the
-// feature options, and the TLS verification preference the controller's configuration holds, absent where the row names none. The MQTT options leave out the
-// factory's clock, so each double's end grace runs on the system clock and a row advancing the root's test clock never expires an end it holds.
+// What a row logs a root in with: the accessories restored onto the bridge, the camera and sensor records in the store, the MQTT a row asks for with how its double
+// stands, the feature options, and the TLS verification preference the controller's configuration holds, absent where the row names none. The MQTT options leave out
+// the factory's clock, so each double's end grace runs on the system clock and a row advancing the root's test clock never expires an end it holds.
 interface LogInOptions {
 
   accessories?: ProtectAccessory[];
   cameras?: ProtectCameraConfig[];
   mqtt?: { connected?: boolean; holdEnd?: Promise<void> };
+  sensors?: ProtectSensorConfig[];
   userOptions?: string[];
   verifyTls?: boolean;
 }
@@ -2170,9 +2193,9 @@ const FRONT_DOOR = adopted(makeCameraConfig({ channels: G6_PRO_ENTRY_CHANNELS, f
   mac: "74ACB9000001", name: "Front Door" }));
 
 /* Log a real controller root in over the controller double's platform: the row's accessories restored onto the bridge first, as Homebridge restores its cache before
- * the plugin logs in, and the row's camera records in the store the root connects to. The controller reports an uptime starting now, so the removal gate stays
- * unsettled and its stability sweep never runs, and nothing but the row's own removal reaches the platform. stop ends the run: Homebridge's shutdown, the double's
- * controller and a settle, so no observe loop or process-global subscription outlives the row.
+ * the plugin logs in, and the row's camera and sensor records in the store the root connects to. The controller reports an uptime starting now, so the removal
+ * gate stays unsettled and its stability sweep never runs, and nothing but the row's own removal reaches the platform. stop ends the run: Homebridge's shutdown, the
+ * double's controller and a settle, so no observe loop or process-global subscription outlives the row.
  *
  * The platform's MQTT factory is HBPU's test factory, so a row reads every call the root made to it. A row asking for MQTT names the refused local broker on the
  * controller's configuration, as a user names theirs, and is handed the double the factory answered, standing as the row asked.
@@ -2186,7 +2209,7 @@ async function logIn(options: LogInOptions = {}): Promise<LoggedInRoot> {
 
   const clock = new TestClock(TEST_CLOCK_EPOCH);
   const nvrConfig: ProtectNvrConfig = { ...makeNvrConfig(), firmwareVersion: "4.3.6", upSince: clock.now(), version: "7.3.70" };
-  const store = new TestStateStore(makeProtectState({ cameras: options.cameras ?? [], nvr: nvrConfig }));
+  const store = new TestStateStore(makeProtectState({ cameras: options.cameras ?? [], nvr: nvrConfig, sensors: options.sensors ?? [] }));
   const factory = new TestMqttClientFactory(options.mqtt);
   const { api, controller, logEntries, nvr: double } = makeTestNvr({ clock, mqttFactory: factory.create, store, userOptions: options.userOptions });
 
@@ -2414,6 +2437,71 @@ describe("the controller root's MQTT availability", () => {
       assert.equal(statements(mqtt, PORCH.mac).at(-1), "offline retained", "the vanished record reached the broker");
       assert.equal(statements(mqtt, SHED.mac).at(-1), "offline retained", "and the unadopted one");
       assert.equal(root.removals.removalStable, false, "with the removal gate closed");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  // The membership pass notes every configured device of its category, the doorbell's package camera through the doorbell, since a camera returning to the adopted
+  // set with its record present is in neither of the pass's lists. A device of another family is noted by its own category's pass and states itself as it leaves.
+  test("a pass that sees a camera leave the adopted set and a later pass that sees it return each note every camera and a doorbell's package camera, and a sensor " +
+    "leaving its own set states itself offline and is noted", async () => {
+
+    const GARAGE = makeSensorConfig({ id: "sensor-garage", mac: "74ACB9000201", name: "Garage Sensor" });
+    const { mqtt, root, stop, store } = await logIn({ cameras: [ PORCH, FRONT_DOOR ], mqtt: {}, sensors: [GARAGE] });
+
+    try {
+
+      const porch = root.getDeviceById(PORCH.id);
+      const frontDoor = root.getDeviceById(FRONT_DOOR.id);
+      const garage = root.getDeviceById(GARAGE.id);
+      const packageCamera = (frontDoor instanceof ProtectCamera) ? frontDoor.packageCamera : null;
+
+      assert.ok(porch && frontDoor && garage && packageCamera, "the root configured both cameras, the doorbell's package camera and the sensor");
+
+      // Each device's note is recorded as it is made, and then made as the device makes it.
+      const noted: string[] = [];
+
+      for(const [ label, device ] of [ [ "front door", frontDoor ], [ "garage", garage ], [ "package camera", packageCamera ], [ "porch", porch ] ] as const) {
+
+        const note = device.noteMembershipChanged.bind(device);
+
+        device.noteMembershipChanged = (): void => {
+
+          noted.push(label);
+          note();
+        };
+      }
+
+      mqtt.connected = false;
+      mqtt.connected = true;
+
+      // What the doorbell, which neither pass moves, has stated once the session's restatements are in.
+      const frontDoorStated = statements(mqtt, FRONT_DOOR.mac).length;
+
+      store.pushCameraPatch(PORCH.id, { isAdopted: false });
+
+      await settle();
+
+      assert.deepEqual(noted.splice(0).toSorted(), [ "front door", "package camera", "porch" ], "the pass that sees the camera leave notes every camera");
+      assert.equal(statements(mqtt, PORCH.mac).at(-1), "offline retained", "and the camera leaving states itself offline");
+      assert.equal(statements(mqtt, FRONT_DOOR.mac).length, frontDoorStated, "while a camera the pass did not move states nothing new");
+
+      store.pushCameraPatch(PORCH.id, { isAdopted: true });
+
+      await settle();
+
+      assert.deepEqual(noted.splice(0).toSorted(), [ "front door", "package camera", "porch" ], "the pass that sees it return notes every camera again");
+      assert.equal(statements(mqtt, PORCH.mac).at(-1), "online retained", "and the camera returning states itself online");
+      assert.equal(statements(mqtt, FRONT_DOOR.mac).length, frontDoorStated, "and the camera the pass did not move still states nothing new");
+
+      store.removeSensorRecord(GARAGE.id);
+
+      await settle();
+
+      assert.deepEqual(noted.splice(0), ["garage"], "the sensor's own pass notes the sensor alone");
+      assert.equal(statements(mqtt, GARAGE.mac).at(-1), "offline retained", "which states itself offline as it leaves");
     } finally {
 
       await stop();
@@ -3327,6 +3415,168 @@ describe("the device-removal cascade", () => {
 
       assert.deepEqual(logEntries.slice(recovered).map((entry) => [ entry.level, formatLogEntry(entry) ]),
         [[ "warn", "Porch Camera [Test Camera Model]: The livestream has recovered after 1 s." ]], "the recovery of the reclaimed episode is said at warn");
+    } finally {
+
+      await stop();
+    }
+  });
+});
+
+/* What the root says when a livestream cannot be read directly from the controller and is read through UniFi OS instead. unifi-protect publishes each fallback on a
+ * process-global channel and says nothing to the user itself. Every row publishes on the real channel and reads the root's own log.
+ */
+describe("the controller root's livestream route fallback narration", () => {
+
+  const PREFIX = "Test Controller [UniFi Dream Machine SE]: ";
+  const NO_DIRECT_ADDRESS = PREFIX + "The Protect controller did not offer a direct livestream connection. Reading livestreams through UniFi OS instead.";
+  const NO_VIDEO = "Porch Camera [Test Camera Model]: The direct livestream connection carried no video. Reading this camera's livestream through UniFi OS until " +
+    "it next reconnects.";
+  const RESTARTING = PREFIX + "The Protect controller's livestream port (TCP 7446) was not answering while the controller restarted. Reading livestreams through " +
+    "UniFi OS until they next reconnect.";
+  const UNREACHABLE = PREFIX + "Unable to reach the Protect controller's livestream port (TCP 7446). Reading livestreams through UniFi OS instead. Check that " +
+    "Homebridge can reach that port on the controller.";
+
+  // Every line logged above debug since the mark, each with its level.
+  const said = (logEntries: readonly TestLogEntry[], mark: number): string[][] => logEntries.slice(mark).filter((entry) => entry.level !== "debug").
+    map((entry) => [ entry.level, formatLogEntry(entry) ]);
+
+  test("a direct route that cannot be reached is said once by the controller, naming the port, however many streams fall back", async () => {
+
+    const { logEntries, stop } = await logIn({ cameras: [PORCH] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key: PORCH.id + ".high", port: 7446, reason: "unreachable" });
+      protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key: PORCH.id + ".low", port: 7446, reason: "unreachable" });
+
+      assert.deepEqual(said(logEntries, mark), [[ "warn", UNREACHABLE ]], "the second stream's fallback repeats nothing");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a controller that offers no direct address is said once at info, and a direct connection that carried no video is said by its camera each time", async () => {
+
+    const { logEntries, stop } = await logIn({ cameras: [PORCH] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key: PORCH.id + ".high", port: null, reason: "noDirectAddress" });
+      protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key: PORCH.id + ".low", port: null, reason: "noDirectAddress" });
+      protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key: PORCH.id + ".high", port: 7446, reason: "noMedia" });
+      protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key: PORCH.id + ".high", port: 7446, reason: "noMedia" });
+
+      assert.deepEqual(said(logEntries, mark), [ [ "info", NO_DIRECT_ADDRESS ], [ "info", NO_VIDEO ], [ "info", NO_VIDEO ] ],
+        "one line for the controller, and one from the camera for each fallback of its own");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a fallback for a camera this controller does not hold says nothing", async () => {
+
+    const { logEntries, stop } = await logIn({ cameras: [PORCH] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      protectChannels.livestreamRouteFallback.publish({ cameraId: "camera-elsewhere", key: "camera-elsewhere.high", port: 7446, reason: "unreachable" });
+
+      assert.deepEqual(logEntries.slice(mark).map(formatLogEntry), [], "another controller's fallback is not this controller's to say");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a fallback while a stream is recovering is held, and said once that stream has recovered", async () => {
+
+    const { logEntries, stop } = await logIn({ cameras: [PORCH] });
+    const key = PORCH.id + ".high";
+
+    try {
+
+      protectChannels.livestreamRecoveryStarted.publish({ attempts: 0, cameraId: PORCH.id, key, sinceLastSegmentMs: 0 });
+
+      const recovering = logEntries.length;
+
+      protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key, port: 7446, reason: "unreachable" });
+
+      assert.deepEqual(said(logEntries, recovering), [], "a stream that has not come back yet is on no route to report");
+
+      protectChannels.livestreamRecoveryRecovered.publish({ cameraId: PORCH.id, downtimeMs: 1000, key });
+
+      assert.deepEqual(said(logEntries, recovering), [ [ "warn", "Porch Camera [Test Camera Model]: The livestream has recovered after 1 s." ],
+        [ "warn", UNREACHABLE ] ], "the recovery is said, then the route the stream came back on");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a fallback held for a recovering stream is dropped when the stream ends, and a new stream's fallback is said at once", async () => {
+
+    const { logEntries, stop } = await logIn({ cameras: [PORCH] });
+    const key = PORCH.id + ".high";
+    const fallBack = (): void => protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key, port: 7446, reason: "unreachable" });
+
+    try {
+
+      protectChannels.livestreamRecoveryStarted.publish({ attempts: 0, cameraId: PORCH.id, key, sinceLastSegmentMs: 0 });
+
+      const recovering = logEntries.length;
+
+      fallBack();
+      protectChannels.livestreamSessionClosed.publish({ cameraId: PORCH.id, key, reason: "the last subscriber disposed" });
+
+      assert.deepEqual(said(logEntries, recovering), [], "a stream that ended before it came back says nothing of its route");
+
+      fallBack();
+
+      assert.deepEqual(said(logEntries, recovering), [[ "warn", UNREACHABLE ]], "the stream that replaced it has no recovery to wait on");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a fallback while a reboot settles is said once as the restart's, and the port line is said again once the controller has settled", async () => {
+
+    const { clock, connection, logEntries, stop } = await logIn({ cameras: [PORCH] });
+    const fallBack = (): void => protectChannels.livestreamRouteFallback.publish({ cameraId: PORCH.id, key: PORCH.id + ".high", port: 7446, reason: "unreachable" });
+
+    try {
+
+      const first = logEntries.length;
+
+      fallBack();
+
+      assert.deepEqual(said(logEntries, first), [[ "warn", UNREACHABLE ]], "the line is said before the reboot");
+
+      connection.emit("controllerRebooted");
+
+      const settling = logEntries.length;
+
+      fallBack();
+      fallBack();
+
+      assert.deepEqual(said(logEntries, settling), [[ "info", RESTARTING ]], "a fallback inside the reboot's settling window is said once, with no port advice");
+
+      clock.advance(PROTECT_NVR_REBOOT_RECENCY_MS);
+
+      const settled = logEntries.length;
+
+      fallBack();
+      fallBack();
+
+      assert.deepEqual(said(logEntries, settled), [[ "warn", UNREACHABLE ]], "the reboot freed the line to be said once more");
     } finally {
 
       await stop();

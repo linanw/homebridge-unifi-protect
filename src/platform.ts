@@ -3,9 +3,11 @@
  * platform.ts: homebridge-unifi-protect platform class.
  */
 import type { API, DynamicPlatformPlugin, Logging } from "homebridge";
-import { APIEvent, AccessoryPersistence, FeatureOptions, FfmpegCodecs, Perms, RtpPortAllocator, addressListingForm, createMqttClient, debugGatedLog, formatErrorMessage,
-  livestreamProcessFactory, notResponding, recordingProcessFactory, systemClock } from "homebridge-plugin-utils";
-import type { Clock, HomebridgePluginLogging, LivestreamProcessFactory, Nullable, RecordingProcessFactory, RetiredTranslation } from "homebridge-plugin-utils";
+import { APIEvent, AccessoryPersistence, FeatureOptions, FfmpegCodecs, Perms, RtpPortAllocator, addressListingForm, createMqttClient, debugGatedLog, execProcessFactory,
+  formatErrorMessage, livestreamProcessFactory, notResponding, recordingProcessFactory, rtpDemuxerFactory, streamingProcessFactory,
+  systemClock } from "homebridge-plugin-utils";
+import type { Clock, ExecProcessFactory, HomebridgePluginLogging, LivestreamProcessFactory, Nullable, RecordingProcessFactory, RetiredTranslation, RtpDemuxerFactory,
+  StreamingProcessFactory } from "homebridge-plugin-utils";
 import { PLATFORM_NAME, PLUGIN_NAME } from "./settings.ts";
 import type { ProtectAccessory, ProtectPlatformConfig } from "./types.ts";
 import { featureOptionCategories, featureOptions } from "./options.ts";
@@ -13,6 +15,7 @@ import type { ProtectBase } from "./devices/device-base.ts";
 import { ProtectNvr } from "./nvr/nvr.ts";
 import type { ProtectOptions } from "./options.ts";
 import type { StreamingDelegateFactory } from "./media/stream-delegate.ts";
+import { carriesTierStack } from "./media/stream-tier-policy.ts";
 import ffmpegPath from "ffmpeg-for-homebridge";
 import { streamingDelegateFactory } from "./media/stream.ts";
 import { translateRetiredOptions } from "./options-retired.ts";
@@ -33,6 +36,9 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
 
   public accessories: ProtectAccessory[];
   public readonly api: API;
+
+  // Whether the host's HAP-NodeJS carries the multi-tier camera stack, read once at construction, since the host's HAP-NodeJS cannot change while the plugin runs.
+  public readonly carriesTierStack: boolean;
   // The owner standing behind each accessory, keyed by accessory UUID, held from the end of the owner's configure until the accessory is removed. A restored accessory
   // with no entry has nothing maintaining its values.
   readonly #claims = new Map<string, ProtectAccessoryOwner>();
@@ -40,6 +46,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
   private _codecSupport: Nullable<FfmpegCodecs> = null;
   public readonly config: ProtectOptions;
   private readonly controllers: ProtectNvr[];
+  public readonly execProcessFactory: ExecProcessFactory;
   public readonly featureOptions: FeatureOptions;
   public readonly livestreamProcessFactory: LivestreamProcessFactory;
   public readonly log: Logging;
@@ -48,14 +55,17 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
   public readonly pluginLog: HomebridgePluginLogging;
   public readonly recordingProcessFactory: RecordingProcessFactory;
   public readonly retiredTranslation: RetiredTranslation;
+  public readonly rtpDemuxerFactory: RtpDemuxerFactory;
   public readonly rtpPorts: RtpPortAllocator;
   public readonly streamingDelegateFactory: StreamingDelegateFactory;
+  public readonly streamingProcessFactory: StreamingProcessFactory;
 
   // Homebridge constructs the platform with three arguments. The fourth is a suite's, handing over the factory every controller builds its MQTT client through.
   constructor(log: Logging, config: ProtectPlatformConfig | undefined, api: API, { mqttFactory = createMqttClient }: { mqttFactory?: typeof createMqttClient } = {}) {
 
     this.accessories = [];
     this.api = api;
+    this.carriesTierStack = carriesTierStack(api.hap);
     this.clock = systemClock;
     this.controllers = [];
 
@@ -70,6 +80,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
      */
     const retiredTranslation = translateRetiredOptions(config?.options ?? []);
 
+    this.execProcessFactory = execProcessFactory;
     this.featureOptions = new FeatureOptions(featureOptionCategories, featureOptions, [...retiredTranslation.configuredOptions]);
     this.livestreamProcessFactory = livestreamProcessFactory;
     this.log = log;
@@ -83,14 +94,22 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
         "Homebridge UI to migrate your configuration permanently.", { entries: retiredTranslation.translated });
     }
 
+    // Say once that this Homebridge carries native HomeKit streaming, which every camera it suits then uses with nothing for the user to set.
+    if(this.carriesTierStack) {
+
+      this.log.info("Homebridge supports native HomeKit streaming. HEVC cameras will use it.");
+    }
+
     // The plugin-side logging root. Debug is gated at global scope and emitted through warn; the other levels route to the Homebridge logger, which formats each
     // line once at the sink. Per-device and per-controller loggers derive from this root through prefixedLog with scope predicates of their own, so the sink wiring
     // lives here and nowhere else; this.log stays the raw Homebridge logger for direct platform-level output.
     this.pluginLog = debugGatedLog(this.log, () => this.testDebug({}));
     this.recordingProcessFactory = recordingProcessFactory;
     this.retiredTranslation = retiredTranslation;
+    this.rtpDemuxerFactory = rtpDemuxerFactory;
     this.rtpPorts = new RtpPortAllocator();
     this.streamingDelegateFactory = streamingDelegateFactory;
+    this.streamingProcessFactory = streamingProcessFactory;
 
     // The FFmpeg path, resolved from the feature option with the legacy configuration property as the transition fallback. An option that is enabled but left empty
     // counts as absent, so an emptied field falls through to the bundled build rather than launching an empty executable name.
@@ -246,13 +265,20 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
    * leaving a restored controller unable to answer them once registered; the exception is StreamingStatus, which HAP only ever writes, and which is how a restored camera
    * with nothing else to refuse shows No Response before its controller is registered. A characteristic HomeKit cannot write takes no write handler, because HAP's own
    * writes to one, StatusActive on a camera's sensors among them, arrive through the same entry point and must land whatever the accessory is answering.
+   *
+   * The services the multi-tier camera stack's controller owns stay out by the same rule, each named only where the host's HAP-NodeJS carries it, since a released
+   * HAP-NodeJS carries none of them. The operating-mode services stay out for a reason of their own: HAP-NodeJS serves the camera-wide operating-mode service through no
+   * handler of its own, as it serves the camera's own operating-mode service, and a handler here would refuse a write of HomeKit Camera Active while the owner reads
+   * unavailable, leaving the camera unable to be switched on or off while it is away.
    */
   private answerUnclaimed(accessory: ProtectAccessory): void {
 
     const { Characteristic: { ConfiguredName, Name, StreamingStatus }, HapStatusError, Service } = this.api.hap;
     const answering = notResponding({ errorClass: HapStatusError, unavailable: () => !this.#claims.get(accessory.UUID)?.isAvailable });
+    const tierServices = [ "CameraBufferManagement", "CameraCapabilities", "CameraClientCertificateManagement", "CameraGlobalOperatingMode", "CameraKeyManagement",
+      "CameraMotionZones", "CameraMultiTierRTPStreamManagement", "CameraWebRTCStreamManagement" ] as const;
     const controllerServices = [ Service.CameraRecordingManagement, Service.CameraRTPStreamManagement, Service.CameraOperatingMode, Service.DataStreamTransportManagement,
-      Service.Microphone, Service.Speaker ].map(({ UUID }) => UUID);
+      Service.Microphone, Service.Speaker, ...tierServices.filter((name) => name in Service).map((name) => Service[name]) ].map(({ UUID }) => UUID);
 
     for(const service of accessory.services.filter(({ UUID }) => UUID !== Service.AccessoryInformation.UUID)) {
 

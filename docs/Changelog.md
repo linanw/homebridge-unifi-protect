@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## 8.5.0 (2026-11-28)
+  * New feature: native HomeKit streaming and recording. Apple modernized HomeKit's camera support in iOS 27, and HBUP now takes full advantage of it...HomeKit gets each camera's own HEVC video exactly as the camera sends it, for live views and HomeKit Secure Video recordings alike, and the picture is noticeably better for it. It's a massive performance improvement, too. HBUP no longer transcodes through FFmpeg for these cameras, which takes almost all of the streaming and recording load off your Homebridge server. There's nothing to set up...on Homebridge 2.6.0-beta.1 or later, a camera that uses HEVC in Protect and has motion detection switches over on its own, the log tells you at startup when your Homebridge supports it, and every other camera keeps working exactly as it does today. Two-way audio, the status light, night vision, and doorbell package cameras all work with it. A camera with video cropping turned on stays on FFmpeg, since native streaming can't crop.
+  * New feature: feature options for native streaming. `Video.Stream.Native` turns it off for a camera, `Video.Stream.Available` chooses which stream qualities HomeKit is offered, `Video.Stream.AlwaysOn` keeps the qualities you choose running so their live views start instantly...most of you won't need it...and `Video.HKSV.Recording.Quality` chooses which quality HomeKit Secure Video records from.
+  * Fix: with video cropping on, snapshots that come from your Protect controller are now cropped even while a camera's video stream is restarting.
+  * Housekeeping.
+
+## 8.4.0 (2026-11-26)
+  * Improvement: livestreams are now far lighter on your Protect controller. HBUP reads each camera's livestream directly from Protect rather than through UniFi OS, and in my testing that takes as much as 90% of the load off the controller. For most of you there's nothing to do. If there's a firewall between Homebridge and your controller, HBUP needs to be able to reach the controller on TCP port 7446...if it can't, it goes back to reading livestreams through UniFi OS, and the log tells you when it does. Your livestreams are still encrypted, just as before. If you've turned on TLS certificate verification, it applies to the connections HBUP makes through UniFi OS. The direct livestream connection is outside that setting...it uses Protect's own built-in certificate rather than the one you installed.
+  * Housekeeping.
+
+## 8.3.1 (2026-11-23)
+  * Fix: audio smart detections now reach HomeKit. With smart detection on, a smoke or CO alarm, glass breakage, a siren, barking, a baby crying, and the other sounds Protect listens for now trip the camera's motion sensor, any smart detection contact sensors or occupancy sensor you've set up for those sounds, and their MQTT topics.
+  * Fix: loitering detections now reach HomeKit as soon as they begin, as zone and line crossing detections do.
+  * Housekeeping.
+
+## 8.3.0 (2026-11-20)
+  * Improvement: much smoother live views. Apple's Home app plays video exactly as it arrives and does no smoothing of its own, so HBUP now does that work for it...video from every camera reaches your Apple devices at a steady, even pace, and motion looks fluid and natural. Newer Apple Silicon Macs do it with less CPU, too.
+  * Improvement: your voice comes through more clearly at the camera when you use two-way audio.
+  * Fix: third-party cameras that use Protect's Improved stream compatibility mode now get snapshots, and their HomeKit Secure Video recordings start from a clean point in the video. HBUP wasn't recognizing where those cameras' video could be picked up from. Thanks to @ztolley for reporting this and tracking down the cause.
+  * Fix: sensors that don't report a battery level, like the UP Air Quality sensor, no longer show a battery in HomeKit.
+  * Housekeeping.
+
 ## 8.2.2 (2026-11-14)
   * Improvement: portrait cameras are now detected more reliably, and every camera is offered a fuller range of resolutions in its own shape, so the Apple device viewing it can ask for a size that matches the camera.
   * Improvement: a live view HBUP passes through without transcoding now uses the camera stream closest in size to what your Apple device asked for, rather than the largest one that fits under it.
