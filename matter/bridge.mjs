@@ -1,26 +1,11 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cameraIdentities, storageUsername } from './bridge-identity.mjs';
 import { cameraAccessory, matterLabel } from './camera.mjs';
 import { cameraSource, cameraText } from './camera-source.mjs';
 import { MatterMedia } from './media.mjs';
 import { attachMetadata, retireMetadata } from './cluster.mjs';
 
 const plugin = 'homebridge-unifi-protect', platform = 'UniFi Protect';
-
-function previousUniqueId(api, username, uuid) {
-  // 8.2.2 let matter.js generate these IDs. Its persisted ID must win over the new deterministic default.
-  if (!username) username = JSON.parse(readFileSync(api.user.configPath(), 'utf8')).bridge?.username;
-  if (!/^(?:[a-f\d]{2}:){5}[a-f\d]{2}$/i.test(username)) return;
-  const bridge = username.replaceAll(':', '');
-  const key = 'root.parts.homebridge-aggregator.parts.' + uuid + '.bridgedDeviceBasicInformation.uniqueId';
-  try {
-    const value = JSON.parse(readFileSync(join(api.user.storagePath(), 'matter', bridge, bridge, key), 'utf8'));
-    if (typeof value !== 'string' || !value || Buffer.byteLength(value) > 32) throw Error('Invalid stored Matter camera unique ID');
-    return value;
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-}
 
 // Restore the original camera endpoint even while the controller is unavailable. Media starts only after discovery.
 function offlineCamera(accessory) {
@@ -32,7 +17,10 @@ function offlineCamera(accessory) {
   };
 }
 
-export function startMatterCameras(api, controllers, ffmpegPath, log, cache = new Map(), bridgeUsername) {
+export function startMatterCameras(api, controllers, ffmpegPath, log, cache = new Map(), bridgeUsername, instanceName) {
+  const config = JSON.parse(readFileSync(api.user.configPath(), 'utf8'));
+  const instance = {controllers: controllers.map(nvr => nvr.config), name: instanceName};
+  const readIdentity = cameraIdentities(api.user.storagePath(), storageUsername(config, instance, bridgeUsername));
   const active = new Map();
   let stopping = false, pending, timer;
 
@@ -47,7 +35,7 @@ export function startMatterCameras(api, controllers, ffmpegPath, log, cache = ne
     const state = await api.matter.getAccessoryState(uuid, 'bridgedDeviceBasicInformation');
     item.metadata = attachMetadata(accessory, {
       directory: api.user.storagePath(), namespace: 'protect', identity: uuid, name: accessory.context.sourceName,
-      uniqueId: previousUniqueId(api, bridgeUsername, uuid) ?? state?.uniqueId, source, label: matterLabel,
+      uniqueId: readIdentity(uuid, camera.mac) ?? state?.uniqueId, source, label: matterLabel,
       update: (cluster, attrs) => api.matter.updateAccessoryState(uuid, cluster, attrs),
       warn: error => log.warn('Matter camera metadata: %s', error.message),
     });

@@ -1,6 +1,6 @@
 {
   "name": "@linanw/homebridge-unifi-protect",
-  "version": "8.5.0-matter.1",
+  "version": "8.5.0-matter.2",
   "publishConfig": {
     "access": "public"
   },
@@ -84,7 +84,7 @@
     "prepublishOnly": "npm run lint && npm run typecheck && npm run build",
     "test": "node --test --experimental-test-coverage --test-timeout=15000 \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "test:matter": "node --test test/matter-camera.test.mjs test/matterdesk.test.mjs test/camera-source.test.mjs",
+    "test:matter": "node --test test/matter-camera.test.mjs test/matterdesk.test.mjs test/camera-source.test.mjs test/bridge-identity.test.mjs",
     "test:watch": "node --test --watch \"src/**/*.test.ts\"",
     "test:tarball": "node test/tarball-smoke.mjs"
   },

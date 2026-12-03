@@ -48,6 +48,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
   private readonly controllers: ProtectNvr[];
   private readonly matterCache = new Map<string, MatterAccessory>();
   private readonly bridgeUsername?: string;
+  private readonly instanceName?: string;
   public readonly execProcessFactory: ExecProcessFactory;
   public readonly featureOptions: FeatureOptions;
   public readonly livestreamProcessFactory: LivestreamProcessFactory;
@@ -68,6 +69,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
     this.accessories = [];
     this.api = api;
     this.bridgeUsername = config?._bridge?.username;
+    this.instanceName = config?.name;
     this.carriesTierStack = carriesTierStack(api.hap);
     this.clock = systemClock;
     this.controllers = [];
@@ -335,7 +337,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
 
         const { startMatterCameras } = await import("../matter/bridge.mjs");
 
-        startMatterCameras(this.api, this.controllers, this.config.videoProcessor, this.log, this.matterCache, this.bridgeUsername);
+        startMatterCameras(this.api, this.controllers, this.config.videoProcessor, this.log, this.matterCache, this.bridgeUsername, this.instanceName);
       } catch(error) {
 
         this.log.error("Unable to load Matter cameras: %s", formatErrorMessage(error));

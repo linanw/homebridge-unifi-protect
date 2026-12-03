@@ -20,11 +20,13 @@
 
 ## Matter camera fork
 
-The public fork `@linanw/homebridge-unifi-protect@8.5.0-matter.1` includes UniFi Protect 8.5.0, native Matter cameras and the MatterDesk name and room editor. On an existing installation, replace the package in the same installation path. For an npm-managed legacy path, keep the dependency key `homebridge-unifi-protect` and use the value `npm:@linanw/homebridge-unifi-protect@8.5.0-matter.1` or the pinned release tarball. Preserve the child bridge username, Homebridge storage and camera caches. Restoring the previous package and restarting that child rolls back the upgrade.
+The public fork `@linanw/homebridge-unifi-protect@8.5.0-matter.2` includes UniFi Protect 8.5.0, native Matter cameras and the MatterDesk name and room editor. On an existing installation, replace the package in the same installation path. For an npm-managed legacy path, keep the dependency key `homebridge-unifi-protect` and use the value `npm:@linanw/homebridge-unifi-protect@8.5.0-matter.2` or the pinned release tarball. Preserve the child bridge username, Homebridge storage and camera caches. Restoring the previous package and restarting that child rolls back the upgrade.
 
 MatterDesk reads the camera's name and stable identity from each camera endpoint. With administrator access on the Protect controller, rename requests update that camera and verify the result against a fresh controller read. Read-only accounts retain a plugin-local name. Protect has no corresponding Apple room field. Set `matterRooms` under the relevant controller to an array of stable `{"key":"entry","label":"Entrance"}` choices. Apple writes require a confirmed companion binding and carry a separate delivery status.
 
 For the MatterDesk companion, create `<Homebridge storage>/protect-homekit` with mode 0700 owned by the exchange worker's UID/GID before starting Homebridge. Mount that directory read/write in the worker under the `protect` scope. The plugin's private request journal is in `<Homebridge storage>/protect-metadata`. Each camera retains its existing serial number, Matter endpoint and bridged unique ID when upgrading from 8.2.2-matter.2.
+
+Version `8.5.0-matter.2` resolves the original camera unique ID in the actual child bridge's Matter storage. A child already upgraded to `8.5.0-matter.1` can recover its earlier identifiers from a pre-upgrade backup while keeping its existing fabrics. See [the recovery instructions](docs/releases/8.5.0-matter.2.md).
 
 ## Device identifiers and network addresses
 

@@ -55,7 +55,7 @@ ProtectNvr.prototype.login = async function () {
     }
     if (result.length === records.length) {
       clearInterval(timer);
-      await writeFile(join(api.user.storagePath(), 'qa-state.json'), JSON.stringify(result));
+      await writeFile(join(api.user.storagePath(), 'qa-state.json'), JSON.stringify({parentPid: process.ppid, cameras: result}));
     }
   }, 250);
   timer.unref();
