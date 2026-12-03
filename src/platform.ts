@@ -2,7 +2,7 @@
  *
  * platform.ts: homebridge-unifi-protect platform class.
  */
-import type { API, DynamicPlatformPlugin, Logging } from "homebridge";
+import type { API, DynamicPlatformPlugin, Logging, MatterAccessory } from "homebridge";
 import { APIEvent, AccessoryPersistence, FeatureOptions, FfmpegCodecs, Perms, RtpPortAllocator, addressListingForm, createMqttClient, debugGatedLog, execProcessFactory,
   formatErrorMessage, livestreamProcessFactory, notResponding, recordingProcessFactory, rtpDemuxerFactory, streamingProcessFactory,
   systemClock } from "homebridge-plugin-utils";
@@ -46,6 +46,8 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
   private _codecSupport: Nullable<FfmpegCodecs> = null;
   public readonly config: ProtectOptions;
   private readonly controllers: ProtectNvr[];
+  private readonly matterCache = new Map<string, MatterAccessory>();
+  private readonly bridgeUsername?: string;
   public readonly execProcessFactory: ExecProcessFactory;
   public readonly featureOptions: FeatureOptions;
   public readonly livestreamProcessFactory: LivestreamProcessFactory;
@@ -65,6 +67,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
 
     this.accessories = [];
     this.api = api;
+    this.bridgeUsername = config?._bridge?.username;
     this.carriesTierStack = carriesTierStack(api.hap);
     this.clock = systemClock;
     this.controllers = [];
@@ -224,6 +227,12 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
     return this._codecSupport;
   }
 
+  // Preserve the previous Matter endpoint identity and restore the camera while its controller reconnects.
+  public configureMatterAccessory(accessory: MatterAccessory): void {
+
+    this.matterCache.set(accessory.UUID, accessory);
+  }
+
   // This gets called when homebridge restores cached accessories at startup. Device discovery does the significant work, and all this does beyond tracking the accessory
   // is tell HomeKit the truth until then: whatever the feature options read, so a plugin disabled globally leaves its restored accessories refusing and registered.
   public configureAccessory(accessory: ProtectAccessory): void {
@@ -326,7 +335,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
 
         const { startMatterCameras } = await import("../matter/bridge.mjs");
 
-        startMatterCameras(this.api, this.controllers, this.config.videoProcessor, this.log);
+        startMatterCameras(this.api, this.controllers, this.config.videoProcessor, this.log, this.matterCache, this.bridgeUsername);
       } catch(error) {
 
         this.log.error("Unable to load Matter cameras: %s", formatErrorMessage(error));

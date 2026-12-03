@@ -27,6 +27,7 @@ export interface ProtectControllerConfig {
   [key: string]: unknown;
   address?: unknown;
   doorbellMessages?: unknown;
+  matterRooms?: unknown;
   mqttTopic?: unknown;
   mqttUrl?: unknown;
   name?: unknown;
@@ -467,7 +468,7 @@ interface ScopedSetting {
  * configuration schema reads. An item key therefore deletes by OMISSION, which is the opposite of how a top-level property deletes, and the migration's assertions
  * have to read the two differently.
  */
-export const CONTROLLER_KEYS = [ "address", "password", "username", "verifyTls" ] as const;
+export const CONTROLLER_KEYS = [ "address", "matterRooms", "password", "username", "verifyTls" ] as const;
 
 // The feature option a device's custom HomeKit name is stored under, at the device's own scope, which is the one scope the option declares and where the plugin
 // reads it.

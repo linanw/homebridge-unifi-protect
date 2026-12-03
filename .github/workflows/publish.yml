@@ -1,0 +1,146 @@
+name: Publish to npm
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'linanw/homebridge-unifi-protect' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      dist_tag: ${{ steps.manifest.outputs.dist_tag }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - id: manifest
+        name: Match the tag to the public package
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const p = require('./package.json');
+          if (p.name !== '@linanw/homebridge-unifi-protect' || p.publishConfig?.access !== 'public' ||
+              p.repository?.url !== 'git+https://github.com/linanw/homebridge-unifi-protect.git' ||
+              process.env.GITHUB_REF_NAME !== 'v' + p.version) throw Error('Tag and fork manifest must match');
+          const tag = p.version.includes('-') ? 'beta' : 'latest';
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + p.version + '\ndist_tag=' + tag + '\n');
+          NODE
+      - name: Provide FFmpeg for camera snapshots and the isolated Homebridge fixture
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:matter
+      - id: pack
+        name: Inspect and install the release tarball into Homebridge
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          npm pack --dry-run --ignore-scripts
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/release" > "$RUNNER_TEMP/pack.json"
+          archive="$RUNNER_TEMP/release/$(jq -er '.[0].filename' "$RUNNER_TEMP/pack.json")"
+          npm run test:tarball -- "$archive"
+          echo "integrity=$(jq -er '.[0].integrity' "$RUNNER_TEMP/pack.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tested-package
+          path: ${{ runner.temp }}/release/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    concurrency:
+      group: npm-homebridge-unifi-protect
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+      INTEGRITY: ${{ needs.verify.outputs.integrity }}
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tested-package
+      - name: Publish the verified bytes through npm Trusted Publishing
+        run: |
+          archive="linanw-homebridge-unifi-protect-$VERSION.tgz"
+          test "sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = "$INTEGRITY"
+          url="https://registry.npmjs.org/@linanw%2fhomebridge-unifi-protect/$VERSION"
+          status=$(curl -sS --retry 2 --max-time 15 -o existing.json -w '%{http_code}' "$url")
+          case "$status" in
+            404) npm publish "./$archive" --ignore-scripts --access public --tag "$DIST_TAG" ;;
+            200) test "$(jq -er '.dist.integrity' existing.json)" = "$INTEGRITY" ;;
+            *) echo "Registry returned HTTP $status" >&2; exit 1 ;;
+          esac
+      - name: Verify public integrity and dist-tag
+        run: |
+          for attempt in {1..18}; do
+            if curl -fsS "https://registry.npmjs.org/@linanw%2fhomebridge-unifi-protect" -o registry.json &&
+               jq -e --arg v "$VERSION" --arg t "$DIST_TAG" --arg i "$INTEGRITY" \
+                 '.name == "@linanw/homebridge-unifi-protect" and ."dist-tags"[$t] == $v and .versions[$v].dist.integrity == $i' registry.json; then exit 0; fi
+            sleep 5
+          done
+          exit 1
+
+  verify-public-install:
+    needs: [verify, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install the published version without credentials
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          install_dir=$(mktemp -d)
+          npm install --prefix "$install_dir" --cache "$install_dir/cache" --no-audit --no-fund "@linanw/homebridge-unifi-protect@$VERSION"
+          test "$(jq -r .version "$install_dir/node_modules/@linanw/homebridge-unifi-protect/package.json")" = "$VERSION"
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tested-package
+          path: dist
+      - name: Record the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          flags=()
+          if [[ "$DIST_TAG" = beta ]]; then flags+=(--prerelease); fi
+          notes="docs/releases/$VERSION.md"
+          if [[ -f "$notes" ]]; then flags+=(--notes-file "$notes"); else flags+=(--generate-notes); fi
+          gh release create "$GITHUB_REF_NAME" "dist/linanw-homebridge-unifi-protect-$VERSION.tgz" --verify-tag "${flags[@]}" --repo "$GITHUB_REPOSITORY"

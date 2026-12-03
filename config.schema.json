@@ -19,6 +19,19 @@
           "title": "UniFi Protect Controller",
           "properties": {
 
+            "matterRooms": {
+              "title": "MatterDesk rooms",
+              "type": "array",
+              "description": "Apple Home room choices for this controller. Use stable MatterDesk room keys and their display labels.",
+              "items": {
+                "type": "object",
+                "required": ["key", "label"],
+                "properties": {
+                  "key": { "type": "string", "minLength": 1 },
+                  "label": { "type": "string", "minLength": 1 }
+                }
+              }
+            },
             "address": {
               "type": "string",
               "title": "Controller Address",

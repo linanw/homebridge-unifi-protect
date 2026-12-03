@@ -1,12 +1,8 @@
-// Camera allocation and WebRTC signaling adapted from linanw's MIT-licensed Mijia plugin.
-import { resolve } from 'import-meta-resolve';
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
-import { MATTER_SNAPSHOT_MAX_BYTES } from './media.mjs';
-
-// Behaviors must share the Homebridge host's Matter runtime and its session/transaction types.
-const host = pathToFileURL(createRequire(import.meta.url).resolve('homebridge')).href;
-const sdk = path => import(resolve('@matter/main/' + path, host));
+// Camera allocation and WebRTC signaling adapted from the MIT-licensed Mijia plugin.
+import { MATTER_SNAPSHOT_MAX_BYTES } from "./media.mjs";
+import { hostImport } from './host.mjs';
+import { cameraText } from './camera-source.mjs';
+const sdk = path => hostImport('@matter/main/' + path);
 const { CameraDevice } = await sdk('devices/camera');
 const { CameraAvStreamManagementServer } = await sdk('behaviors/camera-av-stream-management');
 const { WebRtcTransportProviderServer } = await sdk('behaviors/web-rtc-transport-provider');
@@ -179,13 +175,8 @@ export function enrollMatterSession({ resources, item, transaction, publish, sta
   }
 }
 
-function matterLabel(value) {
-  let label = '';
-  for (const character of value) {
-    if (Buffer.byteLength(label + character) > 32) break;
-    label += character;
-  }
-  return label;
+export function matterLabel(value) {
+  return cameraText(value, 32);
 }
 
 export function cameraAccessory(camera, UUID, media) {

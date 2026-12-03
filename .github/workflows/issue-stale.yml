@@ -14,4 +14,3 @@ permissions:
 jobs:
   stale:
     uses: hjdhjd/github-workflows/.github/workflows/issue-stale.yml@main
-    secrets: inherit

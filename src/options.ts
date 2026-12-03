@@ -29,6 +29,7 @@ export interface ProtectOptions {
 export interface ProtectNvrOptions {
 
   address: string;
+  matterRooms?: { key: string; label: string }[];
   mqttTopic?: string;
   mqttUrl?: string;
   overrideAddress?: string;

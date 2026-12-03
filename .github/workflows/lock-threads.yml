@@ -13,4 +13,3 @@ permissions:
 jobs:
   lock:
     uses: hjdhjd/github-workflows/.github/workflows/lock-threads.yml@main
-    secrets: inherit

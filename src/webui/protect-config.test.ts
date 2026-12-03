@@ -290,7 +290,7 @@ describe("protect webUI legacy-settings migration, per-controller tier", () => {
     const allowlisted: readonly Exclude<keyof ProtectNvrOptions, "mqttTopic" | "mqttUrl" | "overrideAddress">[] = CONTROLLER_KEYS;
     const accountedFor: (typeof CONTROLLER_KEYS)[number] | "mqttTopic" | "mqttUrl" | "overrideAddress" = anyControllerKey();
 
-    assert.deepEqual([...allowlisted].sort(), [ "address", "password", "username", "verifyTls" ],
+    assert.deepEqual([...allowlisted].sort(), [ "address", "matterRooms", "password", "username", "verifyTls" ],
       "the allowlist is exactly the controller properties that stay in the configuration file");
     assert.equal(typeof accountedFor, "string", "every property the controller options type declares is allowlisted or is one of the migrating properties");
   });

@@ -20,9 +20,11 @@
 
 ## Matter camera fork
 
-The public Matter fork is `@linanw/homebridge-unifi-protect`, based on upstream 8.2.2. Version `8.2.2-matter.2` bounds inline Matter JPEGs to 63 KiB before encryption. It preserves frames that already fit, then tries progressively lower JPEG quality at the requested size before reducing resolution. The response reports the dimensions of the returned image.
+The public fork `@linanw/homebridge-unifi-protect@8.5.0-matter.1` includes UniFi Protect 8.5.0, native Matter cameras and the MatterDesk name and room editor. On an existing installation, replace the package in the same installation path. For an npm-managed legacy path, keep the dependency key `homebridge-unifi-protect` and use the value `npm:@linanw/homebridge-unifi-protect@8.5.0-matter.1` or the pinned release tarball. Preserve the child bridge username, Homebridge storage and camera caches. Restoring the previous package and restarting that child rolls back the upgrade.
 
-For an existing installation of `homebridge-unifi-protect@8.2.2-matter.1`, replace the installed plugin in its existing directory. For an npm-managed installation, the dependency can use the legacy key `homebridge-unifi-protect` with the value `npm:@linanw/homebridge-unifi-protect@8.2.2-matter.2` or a pinned scoped tarball. Keep a copy of the previous package and dependency manifest. Keep the same child bridge configuration and cached accessories. The fork retains the original registration name and camera UUID derivation. Use a single installation for this platform. Rolling back uses the previous package at the same path and a restart of the Protect child bridge.
+MatterDesk reads the camera's name and stable identity from each camera endpoint. With administrator access on the Protect controller, rename requests update that camera and verify the result against a fresh controller read. Read-only accounts retain a plugin-local name. Protect has no corresponding Apple room field. Set `matterRooms` under the relevant controller to an array of stable `{"key":"entry","label":"Entrance"}` choices. Apple writes require a confirmed companion binding and carry a separate delivery status.
+
+For the MatterDesk companion, create `<Homebridge storage>/protect-homekit` with mode 0700 owned by the exchange worker's UID/GID before starting Homebridge. Mount that directory read/write in the worker under the `protect` scope. The plugin's private request journal is in `<Homebridge storage>/protect-metadata`. Each camera retains its existing serial number, Matter endpoint and bridged unique ID when upgrading from 8.2.2-matter.2.
 
 ## Device identifiers and network addresses
 
