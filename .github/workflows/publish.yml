@@ -63,7 +63,7 @@ jobs:
   publish:
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       id-token: write
     concurrency:
@@ -86,7 +86,7 @@ jobs:
         run: |
           archive="linanw-homebridge-unifi-protect-$VERSION.tgz"
           test "sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = "$INTEGRITY"
-          url="https://registry.npmjs.org/@linanw%2fhomebridge-unifi-protect/$VERSION"
+          url="https://registry.npmjs.org/@linanw%2fhomebridge-unifi-protect/$VERSION?ci=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           status=$(curl -sS --retry 2 --max-time 15 -o existing.json -w '%{http_code}' "$url")
           case "$status" in
             404) npm publish "./$archive" --ignore-scripts --access public --tag "$DIST_TAG" ;;
@@ -95,17 +95,20 @@ jobs:
           esac
       - name: Verify public integrity and dist-tag
         run: |
-          for attempt in {1..18}; do
-            if curl -fsS "https://registry.npmjs.org/@linanw%2fhomebridge-unifi-protect" -o registry.json &&
+          for attempt in {1..40}; do
+            if curl -fsS --connect-timeout 5 --max-time 15 -o registry.json \
+              "https://registry.npmjs.org/@linanw%2fhomebridge-unifi-protect?ci=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt" &&
                jq -e --arg v "$VERSION" --arg t "$DIST_TAG" --arg i "$INTEGRITY" \
                  '.name == "@linanw/homebridge-unifi-protect" and ."dist-tags"[$t] == $v and .versions[$v].dist.integrity == $i' registry.json; then exit 0; fi
-            sleep 5
+            sleep 10
           done
+          echo "npm did not expose $VERSION under $DIST_TAG with the expected integrity" >&2
           exit 1
 
   verify-public-install:
     needs: [verify, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/setup-node@v6
         with:
@@ -115,9 +118,17 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          install_dir=$(mktemp -d)
-          npm install --prefix "$install_dir" --cache "$install_dir/cache" --no-audit --no-fund "@linanw/homebridge-unifi-protect@$VERSION"
-          test "$(jq -r .version "$install_dir/node_modules/@linanw/homebridge-unifi-protect/package.json")" = "$VERSION"
+          for attempt in {1..10}; do
+            install_dir=$(mktemp -d)
+            if npm install --prefix "$install_dir" --cache "$install_dir/cache" --no-audit --no-fund \
+              --fetch-retries 1 --fetch-timeout 30000 "@linanw/homebridge-unifi-protect@$VERSION" &&
+              test "$(jq -r .version "$install_dir/node_modules/@linanw/homebridge-unifi-protect/package.json")" = "$VERSION"; then
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "Could not install @linanw/homebridge-unifi-protect@$VERSION anonymously" >&2
+          exit 1
 
   release:
     needs: verify
