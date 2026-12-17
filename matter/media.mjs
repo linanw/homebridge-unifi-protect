@@ -9,9 +9,9 @@ const integer = (value, fallback, min, max) => Number.isInteger(value) && value 
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const timer = (callback, ms) => { const value = setTimeout(callback, ms); value.unref(); return value; };
 const isRtp = bytes => Buffer.isBuffer(bytes) && bytes.length >= 12 && bytes.length <= 2048 && (bytes[0] >> 6) === 2;
-// The current Matter secure session encrypts at most 65,535 bytes in one message.
-// Reserve space for the exchange header and the CaptureSnapshotResponse TLV.
-export const MATTER_SNAPSHOT_MAX_BYTES = 63 * 1024;
+// Matter over TCP defaults to a 64,000-byte message limit.
+// Allow 512 bytes for the InvokeResponse and secure message headers.
+export const MATTER_SNAPSHOT_MAX_BYTES = 62 * 1024;
 const exceptionTypes = new Set(['Error', 'TypeError', 'RangeError', 'OperationError', 'InvalidStateError', 'InvalidModificationError', 'InvalidAccessError', 'NotSupportedError', 'SyntaxError', 'AbortError']);
 function sdp(value) {
   if (typeof value !== 'string' || value.length > 65536 || !value.startsWith('v=0') || !value.includes('a=fingerprint:') || !value.includes('a=ice-ufrag:')) throw fault('invalid_sdp');

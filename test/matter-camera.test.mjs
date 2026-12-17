@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import bundledFfmpeg from 'ffmpeg-for-homebridge';
+import { CameraAvStreamManagement } from '@matter/main/clusters/camera-av-stream-management';
+import { TlvInvokeResponse, TlvOfModel } from '@matter/main/types';
 import { MATTER_SNAPSHOT_MAX_BYTES, MatterMedia } from '../matter/media.mjs';
 import { cameraAccessory, enrollMatterSession } from '../matter/camera.mjs';
 
@@ -29,6 +31,7 @@ test('keeps a long Unicode product and camera name within the Matter field limit
 });
 
 const ffmpegPath = bundledFfmpeg || 'ffmpeg';
+const snapshotResponse = CameraAvStreamManagement.schema.children.find(member => member.name === 'CaptureSnapshotResponse');
 
 function syntheticJpeg(width, height, noiseMask) {
   const pixels = Buffer.alloc(width * height * 3);
@@ -42,6 +45,14 @@ function syntheticJpeg(width, height, noiseMask) {
     '-c:v', 'mjpeg', '-q:v', '2', '-f', 'image2pipe', 'pipe:1'], { input: pixels, maxBuffer: 4 * 1024 * 1024 });
 }
 
+function padJpegWithComment(data, length) {
+  // A JPEG comment changes the byte length without changing the decoded image.
+  const comment = Buffer.alloc(length - data.length);
+  comment.writeUInt16BE(0xfffe);
+  comment.writeUInt16BE(comment.length - 2, 2);
+  return Buffer.concat([data.subarray(0, 2), comment, data.subarray(2)]);
+}
+
 function snapshotFrom(data, width, height) {
   const camera = { isReachable: true, stream: {snapshot: {getSnapshot: async () => data}} };
   return new MatterMedia({camera, ffmpegPath}).snapshot({width, height});
@@ -49,7 +60,21 @@ function snapshotFrom(data, width, height) {
 
 function assertFitsAndDecodes(frame) {
   assert.ok(frame.data.length <= MATTER_SNAPSHOT_MAX_BYTES);
-  assert.ok(frame.data.length + 1023 <= 65535, 'leave room for the inline Matter response headers');
+  assert.ok(frame.data.length <= 63_488, 'JPEG exceeds the Matter TCP snapshot budget');
+  const commandFields = TlvOfModel(snapshotResponse).encodeTlv({
+    data: frame.data,
+    imageCodec: CameraAvStreamManagement.ImageCodec.Jpeg,
+    resolution: {width: frame.width, height: frame.height}
+  });
+  const invokeResponse = TlvInvokeResponse.encode({
+    suppressResponse: false,
+    invokeResponses: [{command: {
+      commandPath: {endpointId: 2, clusterId: CameraAvStreamManagement.id, commandId: snapshotResponse.id},
+      commandFields
+    }}],
+    interactionModelRevision: 12
+  });
+  assert.ok(invokeResponse.byteLength + 128 <= 64_000, 'leave room for secure Matter message headers');
   // framemd5 forces a complete decode, independent of the adapter's JPEG header parser.
   const decoded = execFileSync(ffmpegPath, ['-v', 'error', '-xerror', '-i', 'pipe:0',
     '-frames:v', '1', '-threads', '1', '-f', 'framemd5', 'pipe:1'], {input: frame.data, encoding: 'utf8'});
@@ -58,9 +83,16 @@ function assertFitsAndDecodes(frame) {
 }
 
 test('keeps an already fitting Matter JPEG byte-for-byte', async () => {
-  const original = syntheticJpeg(640, 360, 0);
+  const original = padJpegWithComment(syntheticJpeg(640, 360, 0), 63_488);
   const frame = await snapshotFrom(original, 640, 360);
   assert.deepEqual(frame.data, original);
+  assert.deepEqual([frame.width, frame.height], [640, 360]);
+  assertFitsAndDecodes(frame);
+});
+
+test('re-encodes a JPEG that would overflow the Matter TCP response', async () => {
+  const original = padJpegWithComment(syntheticJpeg(640, 360, 0), 64_000);
+  const frame = await snapshotFrom(original, 640, 360);
   assert.deepEqual([frame.width, frame.height], [640, 360]);
   assertFitsAndDecodes(frame);
 });

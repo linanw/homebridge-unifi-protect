@@ -1,6 +1,6 @@
 {
   "name": "@linanw/homebridge-unifi-protect",
-  "version": "8.5.0-matter.2",
+  "version": "8.5.0-matter.3",
   "publishConfig": {
     "access": "public"
   },
